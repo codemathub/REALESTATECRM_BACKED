@@ -705,22 +705,30 @@ async def delete_enquiry(
             detail=f"Enquiry '{enquiry_id}' not found.",
         )
 
-    await db.enquiries.delete_one({"enquiry_id": doc["enquiry_id"]})
-    await db.visits.delete_many({"enquiry_id": doc["enquiry_id"]})
-    await db.followups.delete_many({"enquiry_id": doc["enquiry_id"]})
+    eid = doc["enquiry_id"]
+    linked_visits = await db.visits.find({"enquiry_id": eid}, {"visit_id": 1}).to_list(length=500)
+    deleted_visit_ids = [v["visit_id"] for v in linked_visits if v.get("visit_id")]
+
+    await db.enquiries.delete_one({"enquiry_id": eid})
+    visits_del = await db.visits.delete_many({"enquiry_id": eid})
+    followups_del = await db.followups.delete_many({"enquiry_id": eid})
 
     await log_activity(
         db=db,
         event_type="enquiry.deleted",
         entity_type="enquiry",
-        entity_id=doc["enquiry_id"],
+        entity_id=eid,
         actor_id=str(current_user["_id"]),
         actor_name=current_user.get("full_name", ""),
         actor_role=current_user.get("role", ""),
         details={
-            "deleted_enquiry_id": doc["enquiry_id"],
+            "deleted_enquiry_id": eid,
             "customer_id": doc.get("customer_id"),
             "customer_name": doc.get("customer_name"),
+            "looking_for": doc.get("looking_for"),
+            "deleted_visit_ids": deleted_visit_ids,
+            "deleted_visits_count": visits_del.deleted_count,
+            "deleted_followups_count": followups_del.deleted_count,
         },
     )
 

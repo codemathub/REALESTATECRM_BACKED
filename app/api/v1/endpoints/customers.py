@@ -566,23 +566,34 @@ async def delete_customer(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Customer '{customer_id}' not found.")
 
-    await db.customers.delete_one({"customer_id": doc["customer_id"]})
-    await db.enquiries.delete_many({"customer_id": doc["customer_id"]})
-    await db.visits.delete_many({"customer_id": doc["customer_id"]})
-    await db.followups.delete_many({"customer_id": doc["customer_id"]})
+    cid = doc["customer_id"]
+    linked_enqs = await db.enquiries.find({"customer_id": cid}, {"enquiry_id": 1}).to_list(length=500)
+    deleted_enquiry_ids = [e["enquiry_id"] for e in linked_enqs if e.get("enquiry_id")]
+    linked_visits = await db.visits.find({"customer_id": cid}, {"visit_id": 1}).to_list(length=500)
+    deleted_visit_ids = [v["visit_id"] for v in linked_visits if v.get("visit_id")]
+
+    await db.customers.delete_one({"customer_id": cid})
+    enqs_del = await db.enquiries.delete_many({"customer_id": cid})
+    visits_del = await db.visits.delete_many({"customer_id": cid})
+    followups_del = await db.followups.delete_many({"customer_id": cid})
 
     await log_activity(
         db=db,
         event_type="customer.deleted",
         entity_type="customer",
-        entity_id=doc["customer_id"],
+        entity_id=cid,
         actor_id=str(current_user["_id"]),
         actor_name=current_user.get("full_name", ""),
         actor_role=current_user.get("role", ""),
         details={
-            "deleted_customer_id": doc["customer_id"],
+            "deleted_customer_id": cid,
             "customer_name": doc.get("name"),
             "primary_phone": doc.get("primary_phone"),
+            "deleted_enquiry_ids": deleted_enquiry_ids,
+            "deleted_enquiries_count": enqs_del.deleted_count,
+            "deleted_visit_ids": deleted_visit_ids,
+            "deleted_visits_count": visits_del.deleted_count,
+            "deleted_followups_count": followups_del.deleted_count,
         },
     )
     return {"detail": f"Customer '{doc['customer_id']}' permanently deleted by Super Admin."}

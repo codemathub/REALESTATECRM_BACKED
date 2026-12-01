@@ -502,19 +502,31 @@ async def delete_property(
             detail=f"Property '{property_id}' not found.",
         )
 
-    await db.properties.delete_one({"property_id": property_id.upper()})
-    await db.visits.delete_many({"property_id": property_id.upper()})
-    await db.followups.delete_many({"property_id": property_id.upper()})
+    pid = property_id.upper()
+    linked_visits = await db.visits.find({"property_id": pid}, {"visit_id": 1}).to_list(length=500)
+    deleted_visit_ids = [v["visit_id"] for v in linked_visits if v.get("visit_id")]
+
+    await db.properties.delete_one({"property_id": pid})
+    visits_del = await db.visits.delete_many({"property_id": pid})
+    followups_del = await db.followups.delete_many({"property_id": pid})
 
     await log_activity(
         db=db,
         event_type="property.deleted",
         entity_type="property",
-        entity_id=property_id.upper(),
+        entity_id=pid,
         actor_id=str(current_user["_id"]),
         actor_name=current_user.get("full_name", ""),
         actor_role=current_user.get("role", ""),
-        details={"deleted_property_id": property_id.upper()},
+        details={
+            "deleted_property_id": pid,
+            "society_name": existing.get("society_name"),
+            "property_type": existing.get("property_type"),
+            "location": existing.get("location"),
+            "deleted_visit_ids": deleted_visit_ids,
+            "deleted_visits_count": visits_del.deleted_count,
+            "deleted_followups_count": followups_del.deleted_count,
+        },
     )
 
     return {"detail": f"Property '{property_id.upper()}' permanently deleted by Super Admin."}

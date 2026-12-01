@@ -27,12 +27,15 @@ ACTION_LABELS = {
     "property.deleted": "Property Permanently Deleted",
     "customer.created": "Client Profile Registered",
     "customer.updated": "Client Details Updated",
+    "customer.deleted": "Customer Permanently Deleted",
     "enquiry.created": "New Enquiry Logged",
     "enquiry.status_updated": "Enquiry Status Changed",
+    "enquiry.deleted": "Enquiry Permanently Deleted",
     "visit.scheduled": "Site Visit Scheduled",
     "visit.completed": "Site Visit Completed",
     "visit.claimed": "Site Visit Claimed",
     "visit.cancelled": "Site Visit Cancelled",
+    "visit.deleted": "Site Visit Permanently Deleted",
     "directive.created": "Directive Dispatched",
     "directive.completed": "Directive Completed",
     "directive.cancelled": "Directive Cancelled",
@@ -82,8 +85,24 @@ def build_activity_summary(
         return f"{actor_name} archived property {target}"
     elif event_type == "property.unarchived":
         return f"{actor_name} restored property {target} to active inventory"
-    elif event_type == "property.deleted":
-        return f"{actor_name} permanently deleted property {target}"
+    elif event_type in ("property.deleted", "customer.deleted", "enquiry.deleted", "visit.deleted"):
+        cascade_parts = []
+        enq_cnt = diff_dict.get("deleted_enquiries_count", 0)
+        enq_ids = diff_dict.get("deleted_enquiry_ids") or []
+        if enq_cnt:
+            ids_str = f" [{', '.join(enq_ids[:5])}{'...' if len(enq_ids) > 5 else ''}]" if enq_ids else ""
+            cascade_parts.append(f"{enq_cnt} linked enquiry(s){ids_str}")
+        v_cnt = diff_dict.get("deleted_visits_count", 0)
+        v_ids = diff_dict.get("deleted_visit_ids") or []
+        if v_cnt:
+            ids_str = f" [{', '.join(v_ids[:5])}{'...' if len(v_ids) > 5 else ''}]" if v_ids else ""
+            cascade_parts.append(f"{v_cnt} linked visit(s){ids_str}")
+        f_cnt = diff_dict.get("deleted_followups_count", 0)
+        if f_cnt:
+            cascade_parts.append(f"{f_cnt} linked follow-up(s)")
+        cascade_str = f" (Also deleted: {', '.join(cascade_parts)})" if cascade_parts else ""
+        kind = event_type.split(".")[0]
+        return f"{actor_name} permanently deleted {kind} {target}{cascade_str}"
     elif event_type == "customer.created":
         return f"{actor_name} registered new customer profile {target}"
     elif event_type == "enquiry.created":
@@ -135,7 +154,9 @@ async def get_audit_logs(
     query = {}
 
     if event_type:
-        if event_type.endswith("."):
+        if event_type == "deletions":
+            query["event_type"] = {"$regex": r"\.deleted$"}
+        elif event_type.endswith("."):
             query["event_type"] = {"$regex": f"^{re.escape(event_type)}"}
         else:
             query["event_type"] = event_type
@@ -245,17 +266,31 @@ async def get_audit_logs(
             p_info = prop_map.get(pid)
             if p_info and p_info.get("society_name"):
                 entity_name = f"{pid} ({p_info['society_name']})"
+            elif isinstance(diff_payload, dict) and diff_payload.get("society_name"):
+                ptype = f" • {diff_payload['property_type']}" if diff_payload.get("property_type") else ""
+                entity_name = f"{pid} ({diff_payload['society_name']}{ptype})"
             else:
                 entity_name = f"Property #{pid}"
         elif ent_type == "customer":
             if isinstance(diff_payload, dict) and diff_payload.get("customer_name"):
-                entity_name = f"{diff_payload['customer_name']}"
+                phone = f" • {diff_payload['primary_phone']}" if diff_payload.get("primary_phone") else ""
+                entity_name = f"{diff_payload['customer_name']}{phone}"
             elif isinstance(diff_payload, dict) and diff_payload.get("name"):
                 entity_name = diff_payload["name"]
             else:
                 entity_name = f"Customer #{ent_id}"
+        elif ent_type == "enquiry":
+            if isinstance(diff_payload, dict) and diff_payload.get("customer_name"):
+                lf = f" ({diff_payload['looking_for']})" if diff_payload.get("looking_for") else ""
+                entity_name = f"#{ent_id} • {diff_payload['customer_name']}{lf}"
+            else:
+                entity_name = f"Enquiry #{ent_id}"
         elif ent_type == "visit":
-            entity_name = f"Site Visit #{ent_id}"
+            if isinstance(diff_payload, dict) and (diff_payload.get("customer_name") or diff_payload.get("property_id")):
+                parts = [p for p in [diff_payload.get("customer_name"), diff_payload.get("property_id")] if p]
+                entity_name = f"#{ent_id} • {' / '.join(parts)}"
+            else:
+                entity_name = f"Site Visit #{ent_id}"
         else:
             entity_name = f"{ent_type.title()} #{ent_id}"
 

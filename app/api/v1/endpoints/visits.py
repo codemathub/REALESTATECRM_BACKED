@@ -872,7 +872,9 @@ async def delete_visit(
             "deleted_visit_id": doc["visit_id"],
             "customer_name": doc.get("customer_name"),
             "property_id": doc.get("property_id"),
+            "property_society": doc.get("property_society"),
             "enquiry_id": doc.get("enquiry_id"),
+            "previous_status": doc.get("status"),
         },
     )
 
