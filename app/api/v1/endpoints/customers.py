@@ -567,4 +567,22 @@ async def delete_customer(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Customer '{customer_id}' not found.")
 
     await db.customers.delete_one({"customer_id": doc["customer_id"]})
+    await db.enquiries.delete_many({"customer_id": doc["customer_id"]})
+    await db.visits.delete_many({"customer_id": doc["customer_id"]})
+    await db.followups.delete_many({"customer_id": doc["customer_id"]})
+
+    await log_activity(
+        db=db,
+        event_type="customer.deleted",
+        entity_type="customer",
+        entity_id=doc["customer_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=current_user.get("full_name", ""),
+        actor_role=current_user.get("role", ""),
+        details={
+            "deleted_customer_id": doc["customer_id"],
+            "customer_name": doc.get("name"),
+            "primary_phone": doc.get("primary_phone"),
+        },
+    )
     return {"detail": f"Customer '{doc['customer_id']}' permanently deleted by Super Admin."}

@@ -5,7 +5,7 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pymongo import ReturnDocument
 
-from backend.app.core.deps import get_current_user, require_admin
+from backend.app.core.deps import get_current_user, require_admin, require_roles
 from backend.app.core.database import get_database
 from backend.app.core.datetime_utils import ensure_utc
 from backend.app.schemas.visit import (
@@ -18,6 +18,7 @@ from backend.app.schemas.visit import (
     VisitsListResponse,
 )
 from backend.app.schemas.deal import DealResponse
+from backend.app.services.property_service import log_activity
 from backend.app.services.sequence_service import generate_visit_id, generate_deal_id
 from backend.app.services.notification_service import create_in_app_notification, broadcast_notification
 from backend.app.api.v1.endpoints.properties import get_property_doc
@@ -841,4 +842,39 @@ async def abort_deal_from_visit(
     )
 
     return await visit_doc_to_response(db, updated_doc)
+
+
+@router.delete("/{visit_id}", status_code=status.HTTP_200_OK)
+async def delete_visit(
+    visit_id: str,
+    current_user: dict = Depends(require_roles(["super_admin"])),
+):
+    """Super Admin only permanent deletion of a visit."""
+    db = get_database()
+    doc = await get_visit_doc(db, visit_id)
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Visit '{visit_id}' not found.",
+        )
+
+    await db.visits.delete_one({"visit_id": doc["visit_id"]})
+
+    await log_activity(
+        db=db,
+        event_type="visit.deleted",
+        entity_type="visit",
+        entity_id=doc["visit_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=current_user.get("full_name", ""),
+        actor_role=current_user.get("role", ""),
+        details={
+            "deleted_visit_id": doc["visit_id"],
+            "customer_name": doc.get("customer_name"),
+            "property_id": doc.get("property_id"),
+            "enquiry_id": doc.get("enquiry_id"),
+        },
+    )
+
+    return {"detail": f"Visit '{doc['visit_id']}' permanently deleted by Super Admin."}
 
