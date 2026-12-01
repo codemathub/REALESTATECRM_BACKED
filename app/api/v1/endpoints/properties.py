@@ -503,6 +503,8 @@ async def delete_property(
         )
 
     await db.properties.delete_one({"property_id": property_id.upper()})
+    await db.visits.delete_many({"property_id": property_id.upper()})
+    await db.followups.delete_many({"property_id": property_id.upper()})
 
     await log_activity(
         db=db,

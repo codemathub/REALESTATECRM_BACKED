@@ -706,6 +706,8 @@ async def delete_enquiry(
         )
 
     await db.enquiries.delete_one({"enquiry_id": doc["enquiry_id"]})
+    await db.visits.delete_many({"enquiry_id": doc["enquiry_id"]})
+    await db.followups.delete_many({"enquiry_id": doc["enquiry_id"]})
 
     await log_activity(
         db=db,
