@@ -690,3 +690,37 @@ async def get_enquiry_timeline(
     events.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
     return {"enquiry_id": doc["enquiry_id"], "events": events}
 
+
+@router.delete("/{enquiry_id}", status_code=status.HTTP_200_OK)
+async def delete_enquiry(
+    enquiry_id: str,
+    current_user: dict = Depends(require_roles(["super_admin"])),
+):
+    """Super Admin only permanent deletion of an enquiry."""
+    db = get_database()
+    doc = await get_enquiry_doc(db, enquiry_id)
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Enquiry '{enquiry_id}' not found.",
+        )
+
+    await db.enquiries.delete_one({"enquiry_id": doc["enquiry_id"]})
+
+    await log_activity(
+        db=db,
+        event_type="enquiry.deleted",
+        entity_type="enquiry",
+        entity_id=doc["enquiry_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=current_user.get("full_name", ""),
+        actor_role=current_user.get("role", ""),
+        details={
+            "deleted_enquiry_id": doc["enquiry_id"],
+            "customer_id": doc.get("customer_id"),
+            "customer_name": doc.get("customer_name"),
+        },
+    )
+
+    return {"detail": f"Enquiry '{doc['enquiry_id']}' permanently deleted by Super Admin."}
+
