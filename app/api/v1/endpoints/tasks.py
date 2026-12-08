@@ -1,4 +1,3 @@
-import logging
 import re
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
@@ -20,9 +19,6 @@ from backend.app.schemas.task import (
 )
 from backend.app.services.sequence_service import generate_task_id
 from backend.app.services.notification_service import create_in_app_notification, broadcast_notification
-from backend.app.services.email import send_task_assigned_email, send_task_completed_email
-
-logger = logging.getLogger("estateflow.tasks")
 
 router = APIRouter()
 
@@ -147,32 +143,11 @@ async def create_task(
         db=db,
         user_id=str(target_emp["_id"]),
         title=f"New Task: {payload.title}",
-        body=f"Assigned by {current_user.get('full_name', 'Admin')}. Please respond within {payload.sla_minutes} mins.",
+        body=f"Assigned by {current_user.get('full_name', 'Admin')}. Standard {payload.sla_minutes}m SLA response required.",
         notification_type="task_assigned",
         entity_type="task",
         entity_id=task_id,
     )
-
-    # Send transactional email to assignee if they have a valid email address
-    assignee_email = str(target_emp.get("email") or "").strip()
-    if "@" in assignee_email and "." in assignee_email.split("@")[-1]:
-        try:
-            await send_task_assigned_email(
-                to_email=assignee_email,
-                assignee_name=target_emp.get("full_name", "Team Member"),
-                assigner_name=current_user.get("full_name", "Admin"),
-                task_id=task_id,
-                title=payload.title,
-                priority=payload.priority,
-                task_type=payload.task_type,
-                due_minutes=payload.sla_minutes,
-                client_name=payload.target_client_name,
-                client_phone=payload.target_client_phone,
-                property_id=payload.property_id,
-                instructions=payload.instructions,
-            )
-        except Exception as email_err:
-            logger.warning(f"Task #{task_id} created, but email to {assignee_email} failed: {email_err}")
 
     # Activity log
     await db.activity_events.insert_one({
@@ -193,19 +168,18 @@ async def list_tasks(
     status_filter: Optional[str] = Query(None, alias="status"),
     task_type: Optional[str] = None,
     assigned_to: Optional[str] = None,
-    my_tasks: bool = Query(False),
     search: Optional[str] = None,
     limit: int = Query(50, ge=1, le=100),
     skip: int = Query(0, ge=0),
     current_user: dict = Depends(get_current_user),
 ):
     """
-    List tasks. Executives view their assigned tasks. Admins view all branch tasks (or only their own with my_tasks=true).
+    List tasks. Executives view their assigned tasks. Admins view all branch tasks.
     """
     db = get_database()
     query: dict = {}
 
-    if current_user["role"] == "executive" or my_tasks:
+    if current_user["role"] == "executive":
         query["assigned_to"] = str(current_user["_id"])
     elif assigned_to:
         query["assigned_to"] = assigned_to
@@ -350,36 +324,6 @@ async def complete_task(
         "actor_role": current_user.get("role", "executive"),
         "created_at": now,
     })
-
-    # Notify the Admin/Super Admin who assigned the task
-    if doc.get("assigned_by") and str(doc["assigned_by"]) != user_id_str:
-        remarks_note = f" — \"{payload.get_remarks()}\"" if payload.get_remarks() else ""
-        await create_in_app_notification(
-            db=db,
-            user_id=str(doc["assigned_by"]),
-            title=f"Task Completed: {doc.get('title', doc['task_id'])}",
-            body=f"Completed by {current_user.get('full_name', 'Executive')}{remarks_note}",
-            notification_type="task_completed",
-            entity_type="task",
-            entity_id=doc["task_id"],
-        )
-
-        # Also notify assigner via email if they have a valid email address
-        if ObjectId.is_valid(str(doc["assigned_by"])):
-            assigner_doc = await db.users.find_one({"_id": ObjectId(str(doc["assigned_by"]))}, {"email": 1, "full_name": 1})
-            assigner_email = str((assigner_doc or {}).get("email") or "").strip()
-            if "@" in assigner_email and "." in assigner_email.split("@")[-1]:
-                try:
-                    await send_task_completed_email(
-                        to_email=assigner_email,
-                        assigner_name=(assigner_doc or {}).get("full_name", "Admin"),
-                        completed_by_name=current_user.get("full_name", "Executive"),
-                        task_id=doc["task_id"],
-                        title=doc.get("title", doc["task_id"]),
-                        remarks=payload.get_remarks(),
-                    )
-                except Exception as email_err:
-                    logger.warning(f"Task #{doc['task_id']} completed, but email to {assigner_email} failed: {email_err}")
 
     return await task_doc_to_response(db, updated)
 

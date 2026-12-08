@@ -37,13 +37,6 @@ class Settings(BaseSettings):
     # Resend Transactional Email
     RESEND_API_KEY: str | None = None
     RESEND_FROM_EMAIL: str = "Mad Ad Theory <onboarding@resend.dev>"
-
-    # Optional SMTP Email Fallback / Primary Transport
-    SMTP_HOST: str | None = None
-    SMTP_PORT: int = 587
-    SMTP_USER: str | None = None
-    SMTP_PASS: str | None = None
-    SMTP_FROM_EMAIL: str | None = None
     WEB_URL: str = "http://localhost:5173"
     MOBILE_SCHEME: str = "g2brothers://activate"
 
