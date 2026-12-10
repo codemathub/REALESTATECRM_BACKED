@@ -214,6 +214,21 @@ async def create_property(
         )
 
     now = datetime.now(timezone.utc)
+    owner_norm = normalize_phone(prop_in.owner_phone)
+    # Duplicate Property Guard: prevent same owner + society + config + price active duplicate
+    dup_prop = await db.properties.find_one({
+        "society_id": society["society_id"],
+        "owner_phone_normalized": owner_norm,
+        "property_type": prop_in.property_type,
+        "expected_amount": prop_in.expected_amount,
+        "status": {"$ne": "archived"},
+    })
+    if dup_prop:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Duplicate property already exists ({dup_prop['property_id']}) for this owner, society, configuration, and price.",
+        )
+
     max_retries = 10
 
     for attempt in range(max_retries):
@@ -222,8 +237,10 @@ async def create_property(
         doc["property_id"] = property_id
         doc["society_id"] = society["society_id"]
         doc["society_name"] = society["name"]
-        doc["owner_phone_normalized"] = normalize_phone(prop_in.owner_phone)
+        doc["owner_phone_normalized"] = owner_norm
         doc["agent_phone_normalized"] = normalize_phone(prop_in.agent_phone) if prop_in.agent_phone else None
+        if doc.get("policy_plan") == "15_days" and doc.get("policy_agreement_signed"):
+            doc["priority_status"] = "top_priority"
         doc["created_by"] = str(current_user["_id"])
         doc["created_by_name"] = current_user.get("full_name", "")
         doc["created_at"] = now
