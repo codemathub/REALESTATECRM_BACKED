@@ -263,7 +263,8 @@ async def create_visit(
 @router.get("", response_model=VisitsListResponse)
 async def list_visits(
     status_filter: Optional[str] = Query(None, alias="status"),
-    tab: Optional[str] = Query(None, description="total | completed"),
+    tab: Optional[str] = Query(None, description="total | completed | history"),
+    month: Optional[str] = Query(None, description="YYYY-MM month filter"),
     claim_status: Optional[str] = Query(None),
     my_visits: bool = Query(False),
     open_claims_only: bool = Query(False),
@@ -289,6 +290,17 @@ async def list_visits(
         query["status"] = {"$nin": ["completed", "cancelled"]}
     elif tab == "completed":
         query["status"] = "completed"
+    elif tab == "history":
+        pass
+
+    if month and len(month) == 7 and "-" in month:
+        try:
+            yr, mo = map(int, month.split("-"))
+            m_start = datetime(yr, mo, 1, tzinfo=timezone.utc)
+            m_end = datetime(yr + (1 if mo == 12 else 0), 1 if mo == 12 else mo + 1, 1, tzinfo=timezone.utc)
+            query["scheduled_at"] = {"$gte": m_start, "$lt": m_end}
+        except Exception:
+            pass
 
     if open_claims_only:
         query["claim_status"] = "unclaimed"
