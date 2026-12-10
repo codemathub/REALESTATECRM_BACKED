@@ -21,6 +21,7 @@ from backend.app.schemas.followup import (
 from backend.app.services.sequence_service import generate_followup_id
 from backend.app.services.followup_service import recalculate_enquiry_followup_timestamps
 from backend.app.api.v1.endpoints.enquiries import get_enquiry_doc
+from backend.app.api.v1.endpoints.properties import get_property_doc
 
 router = APIRouter()
 
@@ -56,11 +57,14 @@ async def followup_doc_to_response(db, doc: dict) -> FollowUpResponse:
     return FollowUpResponse(
         id=str(doc["_id"]),
         followup_id=doc["followup_id"],
-        customer_id=doc["customer_id"],
-        customer_name=doc.get("customer_name", "Customer"),
+        entity_type=doc.get("entity_type", "enquiry"),
+        customer_id=doc.get("customer_id"),
+        customer_name=doc.get("customer_name") or doc.get("property_label") or "Record",
         customer_phone=doc.get("customer_phone", ""),
-        enquiry_id=doc["enquiry_id"],
+        enquiry_id=doc.get("enquiry_id"),
         enquiry_requirement=doc.get("enquiry_requirement"),
+        property_id=doc.get("property_id"),
+        property_label=doc.get("property_label"),
         scheduled_at=sched_at,
         responsible_employee=str(doc.get("responsible_employee", "")),
         responsible_name=resp_name,
@@ -90,6 +94,50 @@ async def create_followup(
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
+    responsible = payload.responsible_employee or user_id_str
+    followup_id = await generate_followup_id(db)
+
+    if payload.entity_type == "property":
+        if not payload.property_id:
+            raise HTTPException(status_code=400, detail="property_id is required for property follow-up.")
+        prop = await get_property_doc(db, payload.property_id)
+        if not prop:
+            raise HTTPException(status_code=404, detail=f"Property '{payload.property_id}' not found.")
+        prop_label = prop.get("display_prop_id") or f"{prop.get('society_name', '')} ({prop['property_id']})"
+        doc = {
+            "followup_id": followup_id,
+            "entity_type": "property",
+            "property_id": prop["property_id"],
+            "property_label": prop_label,
+            "customer_id": None,
+            "customer_name": prop.get("owner_name", "Owner"),
+            "customer_phone": prop.get("owner_phone", ""),
+            "enquiry_id": None,
+            "enquiry_requirement": prop.get("property_type"),
+            "scheduled_at": payload.scheduled_at,
+            "responsible_employee": responsible,
+            "notes": payload.notes,
+            "status": "scheduled",
+            "created_by": user_id_str,
+            "created_at": now,
+            "updated_at": now,
+        }
+        result = await db.followups.insert_one(doc)
+        doc["_id"] = result.inserted_id
+        await db.activity_events.insert_one({
+            "event_type": "followup.created",
+            "entity_type": "property",
+            "entity_id": prop["property_id"],
+            "actor_id": user_id_str,
+            "actor_name": current_user.get("full_name", ""),
+            "actor_role": current_user.get("role", "executive"),
+            "details": {"followup_id": followup_id, "notes": payload.notes, "scheduled_at": payload.scheduled_at.isoformat()},
+            "created_at": now,
+        })
+        return await followup_doc_to_response(db, doc)
+
+    if not payload.enquiry_id:
+        raise HTTPException(status_code=400, detail="enquiry_id is required for enquiry follow-up.")
     enquiry = await get_enquiry_doc(db, payload.enquiry_id)
     if not enquiry:
         raise HTTPException(
@@ -97,16 +145,16 @@ async def create_followup(
             detail=f"Enquiry '{payload.enquiry_id}' not found.",
         )
 
-    responsible = payload.responsible_employee or user_id_str
-    followup_id = await generate_followup_id(db)
-
     doc = {
         "followup_id": followup_id,
+        "entity_type": "enquiry",
         "customer_id": enquiry["customer_id"],
         "customer_name": enquiry.get("customer_name", "Customer"),
         "customer_phone": enquiry.get("customer_phone", ""),
         "enquiry_id": enquiry["enquiry_id"],
         "enquiry_requirement": enquiry.get("looking_for"),
+        "property_id": None,
+        "property_label": None,
         "scheduled_at": payload.scheduled_at,
         "responsible_employee": responsible,
         "notes": payload.notes,
@@ -144,6 +192,8 @@ async def list_followups(
     range_filter: Optional[str] = Query(None, alias="range", pattern="^(today|upcoming|overdue|completed|all)$"),
     status_filter: Optional[str] = Query(None, alias="status"),
     enquiry_id: Optional[str] = None,
+    property_id: Optional[str] = None,
+    entity_type: Optional[str] = Query(None, description="enquiry | property"),
     customer_id: Optional[str] = None,
     employee_id: Optional[str] = None,
     search: Optional[str] = Query(None),
@@ -163,6 +213,13 @@ async def list_followups(
 
     if enquiry_id:
         query["enquiry_id"] = enquiry_id
+    if property_id:
+        query["property_id"] = property_id.upper()
+    if entity_type:
+        if entity_type == "enquiry":
+            query["$or"] = [{"entity_type": "enquiry"}, {"entity_type": {"$exists": False}}]
+        else:
+            query["entity_type"] = entity_type
     if customer_id:
         query["customer_id"] = customer_id
     if employee_id:

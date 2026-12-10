@@ -24,6 +24,10 @@ class DealCloseRequest(BaseModel):
     deal_date: Optional[datetime] = None
     responsible_executive_id: Optional[str] = None
     deal_amount: Optional[float] = Field(None, ge=0)
+    owner_ask: Optional[float] = Field(None, ge=0)
+    customer_says: Optional[str] = None
+    final_price: Optional[float] = Field(None, ge=0)
+    broker_other_details: Optional[Dict[str, Optional[str]]] = None
     token_amount: Optional[float] = Field(None, ge=0)
     token_date: Optional[datetime] = None
     final_payment_amount: Optional[float] = Field(None, ge=0)
@@ -85,6 +89,10 @@ class DealResponse(BaseModel):
     external_property_info: Optional[str] = None
     deal_stage: str = "closing"
     deal_amount: float
+    owner_ask: Optional[float] = None
+    customer_says: Optional[str] = None
+    final_price: Optional[float] = None
+    broker_other_details: Optional[Dict[str, Optional[str]]] = None
     deal_date: datetime
     token_amount: Optional[float] = None
     token_date: Optional[datetime] = None

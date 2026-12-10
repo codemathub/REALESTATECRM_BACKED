@@ -4,7 +4,9 @@ from pydantic import BaseModel, Field
 
 
 class FollowUpCreate(BaseModel):
-    enquiry_id: str = Field(..., description="Target Enquiry ID (e.g. ENQ00001)")
+    entity_type: Literal["enquiry", "property"] = "enquiry"
+    enquiry_id: Optional[str] = Field(None, description="Target Enquiry ID (e.g. ENQ00001)")
+    property_id: Optional[str] = Field(None, description="Target Property ID (e.g. PROP00001)")
     scheduled_at: datetime = Field(..., description="Scheduled follow-up date and time")
     responsible_employee: Optional[str] = Field(None, description="Employee user ID responsible (defaults to current user)")
     notes: str = Field(..., min_length=2, max_length=1000, description="Follow-up agenda or call objective")
@@ -29,11 +31,14 @@ class FollowUpCancel(BaseModel):
 class FollowUpResponse(BaseModel):
     id: str
     followup_id: str
-    customer_id: str
-    customer_name: str
-    customer_phone: str
-    enquiry_id: str
+    entity_type: str = "enquiry"
+    customer_id: Optional[str] = None
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
+    enquiry_id: Optional[str] = None
     enquiry_requirement: Optional[str] = None
+    property_id: Optional[str] = None
+    property_label: Optional[str] = None
     scheduled_at: datetime
     responsible_employee: str
     responsible_name: Optional[str] = None

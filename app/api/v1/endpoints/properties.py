@@ -72,11 +72,13 @@ def property_doc_to_response(doc: dict) -> PropertyResponse:
         furnishing=doc.get("furnishing"),
         referred_by=doc.get("referred_by"),
         generated_via=doc.get("generated_via"),
+        generated_via_other=doc.get("generated_via_other"),
         owner_giving_brokerage=bool(doc.get("owner_giving_brokerage", True)),
         property_images=doc.get("property_images", []),
         live_video_recorded=bool(doc.get("live_video_recorded", False)),
         live_video_url=doc.get("live_video_url"),
         is_verified=bool(doc.get("is_verified", False)),
+        verification_checklist=doc.get("verification_checklist", {}),
         verified_by=str(doc["verified_by"]) if doc.get("verified_by") else None,
         verified_by_name=doc.get("verified_by_name"),
         verified_at=ensure_utc(doc.get("verified_at")),
@@ -393,6 +395,11 @@ async def update_property(
         update_fields["agent_phone_normalized"] = normalize_phone(update_fields["agent_phone"])
 
     now = datetime.now(timezone.utc)
+    eff_plan = update_fields.get("policy_plan", existing.get("policy_plan"))
+    eff_signed = update_fields.get("policy_agreement_signed", existing.get("policy_agreement_signed"))
+    if eff_plan == "15_days" and eff_signed:
+        update_fields["priority_status"] = "top_priority"
+
     update_fields["updated_at"] = now
     update_fields["updated_by"] = str(current_user["_id"])
 
@@ -651,6 +658,61 @@ async def unarchive_property(
     )
 
     return property_doc_to_response(updated_doc)
+
+
+@router.post("/{property_id}/verify-checklist", response_model=PropertyResponse)
+async def update_verification_checklist(
+    property_id: str,
+    payload: dict,
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
+):
+    """Admin, Super Admin, or Executive updates 3-item Verification Checklist (Photos, Live Video, Posted)."""
+    db = get_database()
+    existing = await db.properties.find_one({"property_id": property_id.upper()})
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Property '{property_id}' not found.")
+
+    now = datetime.now(timezone.utc)
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    checklist = dict(existing.get("verification_checklist") or {})
+    keys = ["photos_collected", "video_collected", "posted_listed"]
+    changed = []
+    for k in keys:
+        if k in payload:
+            checked = bool(payload[k])
+            checklist[k] = {
+                "checked": checked,
+                "by_name": actor_name,
+                "at": now.isoformat(),
+            }
+            changed.append(f"{k}={'Yes' if checked else 'No'}")
+
+    all_done = all(bool((checklist.get(k) or {}).get("checked")) for k in keys)
+    set_fields: dict = {
+        "verification_checklist": checklist,
+        "updated_at": now,
+        "updated_by": str(current_user["_id"]),
+    }
+    if all_done:
+        set_fields["is_verified"] = True
+        set_fields["verified_by"] = str(current_user["_id"])
+        set_fields["verified_by_name"] = actor_name
+        set_fields["verified_at"] = now
+
+    await db.properties.update_one({"property_id": existing["property_id"]}, {"$set": set_fields})
+    updated = await db.properties.find_one({"property_id": existing["property_id"]})
+
+    await log_activity(
+        db=db,
+        event_type="property.verified",
+        entity_type="property",
+        entity_id=existing["property_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=actor_name,
+        actor_role=current_user.get("role", ""),
+        details={"checklist_updates": changed, "is_verified": all_done, "message": f"Verification checklist updated ({', '.join(changed)})"},
+    )
+    return property_doc_to_response(updated)
 
 
 @router.delete("/{property_id}", status_code=status.HTTP_200_OK)

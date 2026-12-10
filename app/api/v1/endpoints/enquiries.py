@@ -576,7 +576,9 @@ async def close_enquiry_deal(
 
     # 4. Generate sequential Deal ID and persist deal document (starts in 'closing' stage)
     deal_id = await generate_deal_id(db)
-    deal_amount = payload.deal_amount if payload.deal_amount is not None else (float(prop.get("expected_amount", 0.0)) if prop else 0.0)
+    owner_ask = payload.owner_ask if payload.owner_ask is not None else (float(prop.get("expected_amount", 0.0)) if prop else 0.0)
+    final_price = payload.final_price if payload.final_price is not None else (payload.deal_amount if payload.deal_amount is not None else owner_ask)
+    deal_amount = payload.deal_amount if payload.deal_amount is not None else final_price
     exec_id = payload.responsible_executive_id or enquiry.get("claimed_by") or enquiry.get("responsible_employee_id") or str(current_user["_id"])
     exec_name = enquiry.get("claimed_by_name") or enquiry.get("responsible_employee_name") or current_user.get("full_name", "Staff Member")
 
@@ -605,6 +607,10 @@ async def close_enquiry_deal(
         "external_property_info": payload.external_property_info,
         "deal_stage": "closing",
         "deal_amount": deal_amount,
+        "owner_ask": owner_ask,
+        "customer_says": payload.customer_says,
+        "final_price": final_price,
+        "broker_other_details": payload.broker_other_details,
         "deal_date": payload.deal_date or now,
         "token_amount": payload.token_amount,
         "token_date": payload.token_date,

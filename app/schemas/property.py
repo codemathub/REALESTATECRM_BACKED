@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 from backend.app.services.property_service import validate_real_mobile
 
@@ -43,6 +43,7 @@ class PropertyBase(BaseModel):
     furnishing: Optional[str] = None
     referred_by: Optional[str] = None
     generated_via: Optional[str] = None
+    generated_via_other: Optional[Dict[str, Optional[str]]] = None
     owner_giving_brokerage: bool = True
 
     # Verification & Media
@@ -50,9 +51,10 @@ class PropertyBase(BaseModel):
     live_video_recorded: bool = False
     live_video_url: Optional[str] = None
     is_verified: bool = False
+    verification_checklist: Dict[str, Any] = Field(default_factory=dict)
 
-    # Priority & 7/15-Day Guarantee Policy
-    priority_status: Literal["normal", "high"] = "normal"
+    # Priority & 15-Day Guarantee Policy
+    priority_status: Literal["normal", "high", "top_priority"] = "normal"
     policy_plan: Literal["none", "7_days", "15_days"] = "none"
     policy_agreement_signed: bool = False
     policy_token_amount: Optional[float] = Field(None, ge=0)
@@ -108,12 +110,14 @@ class PropertyUpdate(BaseModel):
     furnishing: Optional[str] = None
     referred_by: Optional[str] = None
     generated_via: Optional[str] = None
+    generated_via_other: Optional[Dict[str, Optional[str]]] = None
     owner_giving_brokerage: Optional[bool] = None
     property_images: Optional[List[str]] = None
     live_video_recorded: Optional[bool] = None
     live_video_url: Optional[str] = None
     is_verified: Optional[bool] = None
-    priority_status: Optional[Literal["normal", "high"]] = None
+    verification_checklist: Optional[Dict[str, Any]] = None
+    priority_status: Optional[Literal["normal", "high", "top_priority"]] = None
     policy_plan: Optional[Literal["none", "7_days", "15_days"]] = None
     policy_agreement_signed: Optional[bool] = None
     policy_token_amount: Optional[float] = Field(None, ge=0)

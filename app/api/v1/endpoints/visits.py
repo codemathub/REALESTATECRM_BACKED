@@ -86,6 +86,9 @@ async def visit_doc_to_response(db, doc: dict) -> VisitResponse:
         confirmed_at=ensure_utc(doc.get("confirmed_at")),
         visit_mode=doc.get("visit_mode"),
         external_property_label=doc.get("external_property_label"),
+        external_property_source=doc.get("external_property_source"),
+        external_property_id=doc.get("external_property_id"),
+        external_property_details=doc.get("external_property_details"),
         outcome=doc.get("outcome"),
         remarks=doc.get("remarks"),
         reschedule_reason=doc.get("reschedule_reason"),
@@ -167,6 +170,9 @@ async def create_visit(
         "assigned_to": assigned_to,
         "visit_mode": visit_mode,
         "external_property_label": payload.external_property_label if is_other_prop else None,
+        "external_property_source": payload.external_property_source if is_other_prop else None,
+        "external_property_id": payload.external_property_id if is_other_prop else None,
+        "external_property_details": payload.external_property_details if is_other_prop else None,
         "claim_status": claim_status,
         "claimed_by": None,
         "claimed_at": None,
@@ -227,7 +233,17 @@ async def create_visit(
         actor_id=user_id_str,
         actor_name=actor_name,
         actor_role=user_role,
-        details={"visit_id": visit_id, "property_id": prop_id_val, "message": f"Visit {visit_id} scheduled at {prop_soc_val}"},
+        details={
+            "visit_id": visit_id,
+            "property_id": prop_id_val,
+            "external_property_source": payload.external_property_source,
+            "external_property_id": payload.external_property_id,
+            "external_property_details": payload.external_property_details,
+            "message": (
+                f"Visit {visit_id} scheduled at {prop_soc_val}"
+                + (f" (From: {payload.external_property_source}, ID: {payload.external_property_id} — {payload.external_property_details})" if is_other_prop and (payload.external_property_source or payload.external_property_details) else "")
+            ),
+        },
     )
     if not is_other_prop:
         await log_activity(
@@ -247,6 +263,7 @@ async def create_visit(
 @router.get("", response_model=VisitsListResponse)
 async def list_visits(
     status_filter: Optional[str] = Query(None, alias="status"),
+    tab: Optional[str] = Query(None, description="total | completed"),
     claim_status: Optional[str] = Query(None),
     my_visits: bool = Query(False),
     open_claims_only: bool = Query(False),
@@ -267,6 +284,11 @@ async def list_visits(
 
     if property_id:
         query["property_id"] = property_id
+
+    if tab == "total":
+        query["status"] = {"$nin": ["completed", "cancelled"]}
+    elif tab == "completed":
+        query["status"] = "completed"
 
     if open_claims_only:
         query["claim_status"] = "unclaimed"
@@ -513,6 +535,31 @@ async def complete_visit(
             actor_name=actor_name,
             actor_role=actor_role,
             details={"visit_id": doc["visit_id"], "enquiry_id": doc.get("enquiry_id"), "outcome": payload.outcome, "message": f"Visit {doc['visit_id']} completed: {payload.outcome}"},
+        )
+
+    # Auto-abort linked Customer Enquiry when visit outcome is Not Interested / Disliked
+    if any(k in outcome_str for k in ["not interested", "disliked", "abort"]):
+        abort_reason = payload.remarks or payload.outcome or "Client Not Interested after site visit"
+        await db.enquiries.update_one(
+            {"enquiry_id": doc["enquiry_id"]},
+            {
+                "$set": {
+                    "status": "aborted",
+                    "abort_reason": abort_reason,
+                    "updated_at": now,
+                    "updated_by": user_id_str,
+                }
+            },
+        )
+        await log_activity(
+            db=db,
+            event_type="enquiry.auto_aborted",
+            entity_type="enquiry",
+            entity_id=doc["enquiry_id"],
+            actor_id=user_id_str,
+            actor_name=actor_name,
+            actor_role=actor_role,
+            details={"visit_id": doc["visit_id"], "reason": abort_reason, "message": f"Enquiry auto-aborted after visit {doc['visit_id']}: {abort_reason}"},
         )
 
     # Notify Executive to schedule a Meeting if Field Sales / user marked Ready for Meeting or Interested

@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -32,8 +32,9 @@ class EnquiryBase(BaseModel):
     tenant_type: Optional[str] = "Family"
     furnishing: Optional[str] = None
     move_in_date: Optional[str] = None
-    priority: Literal["hot", "warm", "cold"] = "warm"
+    priority: Literal["immediate", "urgent", "flexible", "hot", "warm", "cold"] = "urgent"
     lead_source: Optional[str] = None
+    lead_source_other: Optional[Dict[str, Optional[str]]] = None
     status: EnquiryStatus = "new"
     responsible_employee_id: Optional[str] = None
     notes: Optional[str] = None
@@ -54,7 +55,9 @@ class EnquiryUpdate(BaseModel):
     tenant_type: Optional[str] = None
     furnishing: Optional[str] = None
     move_in_date: Optional[str] = None
-    priority: Optional[Literal["hot", "warm", "cold"]] = None
+    priority: Optional[Literal["immediate", "urgent", "flexible", "hot", "warm", "cold"]] = None
+    lead_source: Optional[str] = None
+    lead_source_other: Optional[Dict[str, Optional[str]]] = None
     status: Optional[EnquiryStatus] = None
     abort_reason: Optional[str] = None
     responsible_employee_id: Optional[str] = None
