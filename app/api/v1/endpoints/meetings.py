@@ -80,13 +80,13 @@ async def schedule_meeting(
     current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     db = get_database()
-    enquiry = await get_enquiry_doc(db, payload.enquiry_id)
+    enquiry = await get_enquiry_doc(db, payload.enquiry_id.strip().upper())
     if not enquiry:
-        raise HTTPException(status_code=404, detail="Enquiry not found")
+        raise HTTPException(status_code=404, detail=f"Enquiry '{payload.enquiry_id}' not found")
 
-    prop = await get_property_doc(db, payload.property_id)
+    prop = await get_property_doc(db, payload.property_id.strip().upper())
     if not prop:
-        raise HTTPException(status_code=404, detail="Property not found")
+        raise HTTPException(status_code=404, detail=f"Property '{payload.property_id}' not found")
 
     actor_id = str(current_user["_id"])
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"

@@ -692,9 +692,10 @@ async def update_verification_checklist(
     now = datetime.now(timezone.utc)
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     checklist = dict(existing.get("verification_checklist") or {})
-    keys = ["photos_collected", "video_collected", "posted_listed"]
+    all_keys = ["photos_collected", "video_collected", "posted_listed"]
+    required_keys = ["photos_collected", "video_collected", "posted_listed"] if existing.get("policy_plan") == "15_days" else ["photos_collected", "video_collected"]
     changed = []
-    for k in keys:
+    for k in all_keys:
         if k in payload:
             checked = bool(payload[k])
             checklist[k] = {
@@ -704,7 +705,7 @@ async def update_verification_checklist(
             }
             changed.append(f"{k}={'Yes' if checked else 'No'}")
 
-    all_done = all(bool((checklist.get(k) or {}).get("checked")) for k in keys)
+    all_done = all(bool((checklist.get(k) or {}).get("checked")) for k in required_keys)
     set_fields: dict = {
         "verification_checklist": checklist,
         "updated_at": now,
