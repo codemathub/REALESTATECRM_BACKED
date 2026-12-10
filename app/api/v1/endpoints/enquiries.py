@@ -185,7 +185,7 @@ async def list_enquiries(
 @router.post("", response_model=EnquiryResponse, status_code=status.HTTP_201_CREATED)
 async def create_enquiry(
     enq_in: EnquiryCreate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     """
     PRD REQ-ENQ-02: Create enquiry linked to a customer profile.
@@ -439,7 +439,7 @@ async def reassign_enquiry(
 async def update_enquiry(
     enquiry_id: str,
     enq_update: EnquiryUpdate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     """Update mutable enquiry fields."""
     db = get_database()

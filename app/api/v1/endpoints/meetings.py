@@ -199,7 +199,10 @@ async def reschedule_meeting(
     actor_role = current_user.get("role", "executive")
 
     if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id:
-        raise HTTPException(status_code=403, detail="Only the executive who scheduled this meeting or Admin can reschedule it")
+        enq = await get_enquiry_doc(db, meeting["enquiry_id"])
+        owner_id = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to")
+        if owner_id != actor_id:
+            raise HTTPException(status_code=403, detail="Only the executive handling this enquiry/meeting or Admin can reschedule it")
 
     now = datetime.now(timezone.utc)
     new_count = int(meeting.get("rescheduled_count", 0)) + 1
@@ -259,7 +262,10 @@ async def complete_meeting(
     actor_role = current_user.get("role", "executive")
 
     if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id:
-        raise HTTPException(status_code=403, detail="Only the executive who scheduled this meeting or Admin can complete it")
+        enq = await get_enquiry_doc(db, meeting["enquiry_id"])
+        owner_id = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to")
+        if owner_id != actor_id:
+            raise HTTPException(status_code=403, detail="Only the executive handling this enquiry/meeting or Admin can complete it")
 
     if payload.outcome == "meeting_fail" and not (payload.reason and payload.reason.strip()):
         raise HTTPException(status_code=400, detail="Please enter a reason when marking a meeting as failed")
