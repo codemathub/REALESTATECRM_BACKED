@@ -18,6 +18,8 @@ from backend.app.api.v1.endpoints import (
     reports,
     excel,
     whatsapp,
+    meetings,
+    deals,
 )
 
 api_v1_router = APIRouter()
@@ -39,5 +41,7 @@ api_v1_router.include_router(archives.router, prefix="/archives", tags=["archive
 api_v1_router.include_router(reports.router, prefix="/reports", tags=["reports"])
 api_v1_router.include_router(excel.router, prefix="/excel", tags=["excel"])
 api_v1_router.include_router(whatsapp.router, prefix="/whatsapp", tags=["whatsapp"])
+api_v1_router.include_router(meetings.router, prefix="/meetings", tags=["meetings"])
+api_v1_router.include_router(deals.router, prefix="/deals", tags=["deals"])
 
 

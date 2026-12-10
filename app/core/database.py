@@ -148,51 +148,58 @@ async def init_db_indexes(db: AsyncIOMotorDatabase):
             })
         logger.info("Seeded 10 baseline societies successfully.")
 
-    # Seed Master Data Categories from PRD Section 7 if empty
-    master_count = await db.master_data_options.count_documents({})
-    if master_count == 0:
-        logger.info("Seeding initial master data categories...")
-        now = datetime.now(timezone.utc)
-        seed_categories = {
-            "property_type": [
-                "1 BHK", "2 BHK", "2 BHK + 2T", "2 BHK + Study",
-                "3 BHK", "3 BHK + 3T", "4 BHK", "5 BHK",
-                "Villa", "Independent House", "Builder Floor", "Plot", "Commercial"
-            ],
-            "additional_room": [
-                "Study", "Store Room", "Servant Room", "Terrace", "Balcony", "Pooja Room"
-            ],
-            "location": [
-                "Techzone 4", "Sector 4 Greater Noida", "Noida Extension", "Greater noida west"
-            ],
-            "tenant_type": [
-                "Family", "Bachelor", "Family + Bachelor", "Company Lease"
-            ],
-            "lead_source": [
-                "Reference", "Website", "WhatsApp", "Walk-in", "Advertisement"
-            ],
-            "customer_type": [
-                "Tenant", "Buyer", "Agent", "Owner"
-            ],
-            "maintenance_mode": [
-                "Include", "Extra"
-            ],
-        }
+    # Ensure all standard Master Data Categories & options exist (non-destructive upsert)
+    now = datetime.now(timezone.utc)
+    seed_categories = {
+        "property_type": [
+            "1 RK", "1 BHK", "2 BHK", "2 BHK + Study",
+            "3 BHK", "3 BHK + 3T", "3 BHK + Study/Store", "4 BHK",
+            "Villa", "Studio", "Commercial Space"
+        ],
+        "additional_room": [
+            "Study", "Store Room", "Servant Room", "Terrace", "Balcony", "Pooja Room"
+        ],
+        "location": [
+            "Techzone 4", "Sector 4 Greater Noida", "Noida Extension", "Greater noida west"
+        ],
+        "tenant_type": [
+            "Bachelor", "Family", "Company", "Shared"
+        ],
+        "lead_source": [
+            "Facebook Marketplace", "Facebook Page", "Insta", "Phone Call",
+            "WhatsApp", "Forum NBH", "Forum MyGate", "Reference", "Other"
+        ],
+        "customer_type": [
+            "Tenant", "Buyer", "Agent", "Owner"
+        ],
+        "maintenance_mode": [
+            "Include", "Extra"
+        ],
+        "furnishing": [
+            "Semi", "Fully", "Raw"
+        ],
+    }
 
-        for cat, values in seed_categories.items():
-            for s_idx, val in enumerate(values, start=1):
-                await db.master_data_options.insert_one({
-                    "category": cat,
-                    "value": val,
-                    "value_normalized": val.strip().lower(),
-                    "is_active": True,
-                    "sort_order": s_idx,
-                    "metadata": {},
-                    "created_by": None,
-                    "created_at": now,
-                    "updated_at": now,
-                })
-        logger.info("Seeded master data options successfully.")
+    for cat, values in seed_categories.items():
+        for s_idx, val in enumerate(values, start=1):
+            norm = val.strip().lower()
+            await db.master_data_options.update_one(
+                {"category": cat, "value_normalized": norm},
+                {
+                    "$setOnInsert": {
+                        "category": cat,
+                        "value": val,
+                        "value_normalized": norm,
+                        "is_active": True,
+                        "sort_order": s_idx,
+                        "metadata": {},
+                        "created_by": None,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                },
+                upsert=True,
+            )
 
 
 async def connect_to_mongo():

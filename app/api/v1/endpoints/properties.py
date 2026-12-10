@@ -39,14 +39,17 @@ async def get_property_doc(db, property_id: str):
 
 
 def property_doc_to_response(doc: dict) -> PropertyResponse:
+    soc_id = doc.get("society_id", "")
+    prop_id = doc["property_id"]
     return PropertyResponse(
         id=str(doc["_id"]),
-        property_id=doc["property_id"],
+        property_id=prop_id,
+        display_prop_id=f"{soc_id} / {prop_id}" if soc_id else prop_id,
         transaction_type=doc.get("transaction_type", "rent"),
         property_type=doc["property_type"],
         bhk=doc.get("bhk"),
         additional_rooms=doc.get("additional_rooms", []),
-        society_id=doc["society_id"],
+        society_id=soc_id,
         society_name=doc.get("society_name", ""),
         location=doc.get("location", ""),
         expected_amount=float(doc.get("expected_amount", 0.0)),
@@ -65,6 +68,24 @@ def property_doc_to_response(doc: dict) -> PropertyResponse:
         tenant_type=doc.get("tenant_type"),
         status=doc.get("status", "available"),
         notes=doc.get("notes"),
+        area_sqft=float(doc["area_sqft"]) if doc.get("area_sqft") is not None else None,
+        furnishing=doc.get("furnishing"),
+        referred_by=doc.get("referred_by"),
+        generated_via=doc.get("generated_via"),
+        owner_giving_brokerage=bool(doc.get("owner_giving_brokerage", True)),
+        property_images=doc.get("property_images", []),
+        live_video_recorded=bool(doc.get("live_video_recorded", False)),
+        live_video_url=doc.get("live_video_url"),
+        is_verified=bool(doc.get("is_verified", False)),
+        verified_by=str(doc["verified_by"]) if doc.get("verified_by") else None,
+        verified_by_name=doc.get("verified_by_name"),
+        verified_at=ensure_utc(doc.get("verified_at")),
+        priority_status=doc.get("priority_status", "normal"),
+        policy_plan=doc.get("policy_plan", "none"),
+        policy_agreement_signed=bool(doc.get("policy_agreement_signed", False)),
+        policy_token_amount=float(doc["policy_token_amount"]) if doc.get("policy_token_amount") is not None else None,
+        policy_token_status=doc.get("policy_token_status", "none"),
+        policy_start_date=ensure_utc(doc.get("policy_start_date")),
         created_by=str(doc.get("created_by", "")),
         created_by_name=doc.get("created_by_name"),
         updated_by=str(doc.get("updated_by", "")) if doc.get("updated_by") else None,
@@ -171,11 +192,11 @@ async def list_properties(
 @router.post("", response_model=PropertyResponse, status_code=status.HTTP_201_CREATED)
 async def create_property(
     prop_in: PropertyCreate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     """
-    PRD REQ-PROP-01: Create property with server-generated unique Property ID (5 letters + 3 digits).
-    Both Admin and Executive can create properties.
+    Create property with server-generated unique Property ID.
+    Only Super Admin and Admin can add properties (Executives & Field Sales are read-only).
     """
     db = get_database()
 
@@ -337,9 +358,9 @@ async def add_property_note(
 async def update_property(
     property_id: str,
     prop_update: PropertyUpdate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
-    """PRD REQ-PROP-03: Update existing property record. Property ID is immutable."""
+    """Update existing property record (Admin / Super Admin only). Logs exact changed fields."""
     db = get_database()
     existing = await db.properties.find_one({"property_id": property_id.upper()})
     if not existing:
@@ -382,6 +403,13 @@ async def update_property(
 
     updated_doc = await db.properties.find_one({"property_id": property_id.upper()})
 
+    changed_summary = {}
+    for k, new_val in update_fields.items():
+        if k not in ("updated_at", "updated_by"):
+            old_val = existing.get(k)
+            if old_val != new_val:
+                changed_summary[k] = {"from": str(old_val) if old_val is not None else None, "to": str(new_val) if new_val is not None else None}
+
     await log_activity(
         db=db,
         event_type="property.updated",
@@ -390,10 +418,151 @@ async def update_property(
         actor_id=str(current_user["_id"]),
         actor_name=current_user.get("full_name", ""),
         actor_role=current_user.get("role", ""),
-        details={"updated_fields": list(update_fields.keys())},
+        details={
+            "updated_fields": list(changed_summary.keys()) or list(update_fields.keys()),
+            "changes": changed_summary,
+            "edited_after_approval": bool(existing.get("is_verified", False)),
+            "society_name": updated_doc.get("society_name"),
+        },
     )
 
+    if any(k.startswith("policy_") or k == "priority_status" for k in update_fields.keys()):
+        await log_activity(
+            db=db,
+            event_type="policy.updated",
+            entity_type="property",
+            entity_id=property_id.upper(),
+            actor_id=str(current_user["_id"]),
+            actor_name=current_user.get("full_name", ""),
+            actor_role=current_user.get("role", ""),
+            details={
+                "property_id": property_id.upper(),
+                "society_name": updated_doc.get("society_name"),
+                "policy_plan": updated_doc.get("policy_plan"),
+                "policy_agreement_signed": updated_doc.get("policy_agreement_signed"),
+                "policy_token_amount": updated_doc.get("policy_token_amount"),
+                "policy_token_status": updated_doc.get("policy_token_status"),
+            },
+        )
+
     return property_doc_to_response(updated_doc)
+
+
+@router.post("/{property_id}/verify", response_model=PropertyResponse, summary="Verify & approve property (Admin / Super Admin)")
+async def verify_property(
+    property_id: str,
+    payload: dict = {},
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    existing = await get_property_doc(db, property_id)
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Property '{property_id}' not found.")
+
+    now = datetime.now(timezone.utc)
+    pid = existing["property_id"]
+    is_verified = bool(payload.get("is_verified", True))
+    live_video = payload.get("live_video_recorded", existing.get("live_video_recorded", False))
+
+    await db.properties.update_one(
+        {"property_id": pid},
+        {
+            "$set": {
+                "is_verified": is_verified,
+                "live_video_recorded": bool(live_video),
+                "verified_by": str(current_user["_id"]) if is_verified else None,
+                "verified_by_name": current_user.get("full_name", "") if is_verified else None,
+                "verified_at": now if is_verified else None,
+                "updated_at": now,
+                "updated_by": str(current_user["_id"]),
+            }
+        },
+    )
+    updated_doc = await db.properties.find_one({"property_id": pid})
+
+    await log_activity(
+        db=db,
+        event_type="property.verified" if is_verified else "property.unverified",
+        entity_type="property",
+        entity_id=pid,
+        actor_id=str(current_user["_id"]),
+        actor_name=current_user.get("full_name", ""),
+        actor_role=current_user.get("role", ""),
+        details={
+            "property_id": pid,
+            "society_name": existing.get("society_name"),
+            "live_video_recorded": bool(live_video),
+            "images_count": len(existing.get("property_images", [])),
+        },
+    )
+    return property_doc_to_response(updated_doc)
+
+
+@router.get("/{property_id}/timeline", summary="Complete chronological activity log for a property")
+async def get_property_timeline(
+    property_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    db = get_database()
+    doc = await get_property_doc(db, property_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Property '{property_id}' not found.")
+    pid = doc["property_id"]
+
+    # Collect all activity events for this property + linked visits & meetings
+    events = []
+    act_cursor = db.activity_events.find({"entity_type": "property", "entity_id": pid}).sort("created_at", -1).limit(100)
+    for a in await act_cursor.to_list(length=100):
+        ts = ensure_utc(a.get("created_at"))
+        events.append({
+            "id": str(a["_id"]),
+            "event_type": a.get("event_type", "property.activity"),
+            "actor_name": a.get("actor_name") or a.get("actor_role", "System"),
+            "actor_role": a.get("actor_role", "system"),
+            "details": a.get("details") or {},
+            "timestamp": ts.isoformat() if ts else None,
+        })
+
+    # Also include visits & meetings linked to this property
+    v_cursor = db.visits.find({"property_id": pid}).sort("created_at", -1).limit(50)
+    for v in await v_cursor.to_list(length=50):
+        ts = ensure_utc(v.get("created_at"))
+        events.append({
+            "id": f"visit-{v['_id']}",
+            "event_type": f"visit.{v.get('status', 'scheduled')}",
+            "actor_name": v.get("assigned_name") or v.get("created_by_name") or "Staff",
+            "actor_role": "field_executive",
+            "details": {
+                "visit_id": v.get("visit_id"),
+                "customer_name": v.get("customer_name"),
+                "status": v.get("status"),
+                "outcome": v.get("outcome"),
+                "remarks": v.get("remarks"),
+                "reschedule_reason": v.get("reschedule_reason"),
+            },
+            "timestamp": ts.isoformat() if ts else None,
+        })
+
+    m_cursor = db.meetings.find({"property_id": pid}).sort("created_at", -1).limit(50)
+    for m in await m_cursor.to_list(length=50):
+        ts = ensure_utc(m.get("created_at"))
+        events.append({
+            "id": f"meeting-{m['_id']}",
+            "event_type": f"meeting.{m.get('status', 'scheduled')}",
+            "actor_name": m.get("scheduled_by_name") or "Executive",
+            "actor_role": "executive",
+            "details": {
+                "meeting_id": m.get("meeting_id"),
+                "customer_name": m.get("customer_name"),
+                "status": m.get("status"),
+                "notes": m.get("notes"),
+                "failure_reason": m.get("failure_reason"),
+            },
+            "timestamp": ts.isoformat() if ts else None,
+        })
+
+    events.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
+    return {"property_id": pid, "events": events}
 
 
 @router.post("/{property_id}/archive", response_model=PropertyResponse)
@@ -487,12 +656,10 @@ async def unarchive_property(
 @router.delete("/{property_id}", status_code=status.HTTP_200_OK)
 async def delete_property(
     property_id: str,
-    current_user: dict = Depends(require_roles(["super_admin"])),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     """
-    PRD REQ-PROP-06 & Section 3.1:
-    Only Super Admin can permanently delete records.
-    Admin and Executive roles are strictly rejected with 403 Forbidden.
+    Super Admin and Admin can permanently delete property records (logged in Audit Log).
     """
     db = get_database()
     existing = await db.properties.find_one({"property_id": property_id.upper()})

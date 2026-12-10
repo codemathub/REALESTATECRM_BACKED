@@ -72,16 +72,16 @@ async def create_user_direct(
         )
 
     if current_user.get("role") != "super_admin":
-        if req.role != "executive":
+        if req.role not in ["executive", "field_executive"]:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admins are strictly restricted to provisioning Executive accounts. Only Super Admin can create Admin accounts.",
+                detail="Admins can only provision Executive or Field Sales accounts. Only Super Admin can create Admin accounts.",
             )
     else:
-        if req.role not in ["admin", "executive"]:
+        if req.role not in ["admin", "executive", "field_executive"]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Role must be either 'admin' or 'executive'.",
+                detail="Role must be 'admin', 'executive', or 'field_executive'.",
             )
 
     existing = await db.users.find_one({"email_normalized": email_norm})
@@ -234,9 +234,9 @@ async def list_users(
     db = get_database()
     query = {}
 
-    # Admins can only see Executive accounts and other Admins
+    # Admins can see Executive, Field Sales, and Admin accounts
     if current_user["role"] == "admin":
-        query["role"] = {"$in": ["executive", "admin"]}
+        query["role"] = {"$in": ["executive", "field_executive", "admin"]}
     elif role:
         query["role"] = role
 

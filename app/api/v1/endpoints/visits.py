@@ -83,6 +83,9 @@ async def visit_doc_to_response(db, doc: dict) -> VisitResponse:
         claimed_by_name=claimed_by_name,
         claimed_at=ensure_utc(doc.get("claimed_at")),
         status=doc.get("status", "scheduled"),
+        confirmed_at=ensure_utc(doc.get("confirmed_at")),
+        visit_mode=doc.get("visit_mode"),
+        external_property_label=doc.get("external_property_label"),
         outcome=doc.get("outcome"),
         remarks=doc.get("remarks"),
         reschedule_reason=doc.get("reschedule_reason"),
@@ -114,25 +117,39 @@ async def create_visit(
             detail=f"Enquiry '{payload.enquiry_id}' not found.",
         )
 
-    # 2. Verify Property
-    prop = await get_property_doc(db, payload.property_id)
-    if not prop:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Property '{payload.property_id}' not found.",
-        )
+    # 2. Verify Property (or allow OTHER external property)
+    is_other_prop = payload.property_id.strip().upper() == "OTHER"
+    prop = None
+    if not is_other_prop:
+        prop = await get_property_doc(db, payload.property_id)
+        if not prop:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Property '{payload.property_id}' not found.",
+            )
 
     user_role = current_user.get("role", "executive")
     user_id_str = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
 
-    # 3. Determine assignment & claim status
-    # Any scheduled visit defaults directly to the creator so it immediately appears in their schedule
-    assigned_to = payload.assigned_to or user_id_str
-    claim_status = "direct_assigned"
+    # 3. Determine assignment & claim status from visit_mode
+    visit_mode = payload.visit_mode or ("assign" if payload.assigned_to else "self")
+    if visit_mode == "open":
+        assigned_to = None
+        claim_status = "unclaimed"
+    elif visit_mode == "assign" and payload.assigned_to:
+        assigned_to = payload.assigned_to
+        claim_status = "direct_assigned"
+    else:
+        assigned_to = payload.assigned_to or user_id_str
+        claim_status = "direct_assigned"
 
     visit_id = await generate_visit_id(db)
 
     scheduled_utc = payload.scheduled_at.replace(tzinfo=timezone.utc) if payload.scheduled_at.tzinfo is None else payload.scheduled_at.astimezone(timezone.utc)
+
+    prop_id_val = "OTHER" if is_other_prop else prop["property_id"]
+    prop_soc_val = (payload.external_property_label or "Other / External Property") if is_other_prop else prop.get("society_name", "")
 
     visit_doc = {
         "visit_id": visit_id,
@@ -140,14 +157,16 @@ async def create_visit(
         "customer_name": enquiry.get("customer_name", "Customer"),
         "customer_phone": enquiry.get("customer_phone", ""),
         "enquiry_id": enquiry["enquiry_id"],
-        "property_id": prop["property_id"],
-        "property_society": prop.get("society_name", ""),
-        "property_bhk": prop.get("property_type") or prop.get("bhk"),
-        "property_location": prop.get("location", ""),
-        "property_amount": float(prop.get("expected_amount", 0.0)),
-        "property_transaction_type": prop.get("transaction_type", "rent"),
+        "property_id": prop_id_val,
+        "property_society": prop_soc_val,
+        "property_bhk": None if is_other_prop else (prop.get("property_type") or prop.get("bhk")),
+        "property_location": "" if is_other_prop else prop.get("location", ""),
+        "property_amount": 0.0 if is_other_prop else float(prop.get("expected_amount", 0.0)),
+        "property_transaction_type": enquiry.get("transaction_type", "rent") if is_other_prop else prop.get("transaction_type", "rent"),
         "scheduled_at": scheduled_utc,
         "assigned_to": assigned_to,
+        "visit_mode": visit_mode,
+        "external_property_label": payload.external_property_label if is_other_prop else None,
         "claim_status": claim_status,
         "claimed_by": None,
         "claimed_at": None,
@@ -166,7 +185,7 @@ async def create_visit(
         await create_in_app_notification(
             db=db,
             user_id=assigned_to,
-            title=f"Site Visit Assigned: {prop.get('society_name', 'Property')}",
+            title=f"Site Visit Assigned: {prop_soc_val or 'Property'}",
             body=f"Visit scheduled for {payload.scheduled_at} with {enquiry.get('customer_name', 'client')}.",
             notification_type="visit_assigned",
             entity_type="visit",
@@ -175,29 +194,52 @@ async def create_visit(
     elif claim_status == "unclaimed":
         await broadcast_notification(
             db=db,
-            target_roles=["executive"],
+            target_roles=["executive", "field_executive"],
             title="Open Visit Claim Available",
-            body=f"New visit at {prop.get('society_name', 'Property')} available in claim pool.",
+            body=f"New visit at {prop_soc_val or 'Property'} available in claim pool.",
             notification_type="visit_claim",
             entity_type="visit",
             entity_id=visit_id,
         )
 
-    # Record Audit Event
-    await db.activity_events.insert_one({
-        "event_type": "visit.created",
-        "entity_type": "visit",
-        "entity_id": visit_id,
-        "actor_id": user_id_str,
-        "actor_role": user_role,
-        "details": {
+    # Record Audit Events on visit, enquiry, and property
+    await log_activity(
+        db=db,
+        event_type="visit.created",
+        entity_type="visit",
+        entity_id=visit_id,
+        actor_id=user_id_str,
+        actor_name=actor_name,
+        actor_role=user_role,
+        details={
             "enquiry_id": enquiry["enquiry_id"],
-            "property_id": prop["property_id"],
+            "property_id": prop_id_val,
             "claim_status": claim_status,
+            "visit_mode": visit_mode,
             "assigned_to": assigned_to,
         },
-        "created_at": now,
-    })
+    )
+    await log_activity(
+        db=db,
+        event_type="visit.created",
+        entity_type="enquiry",
+        entity_id=enquiry["enquiry_id"],
+        actor_id=user_id_str,
+        actor_name=actor_name,
+        actor_role=user_role,
+        details={"visit_id": visit_id, "property_id": prop_id_val, "message": f"Visit {visit_id} scheduled at {prop_soc_val}"},
+    )
+    if not is_other_prop:
+        await log_activity(
+            db=db,
+            event_type="visit.created",
+            entity_type="property",
+            entity_id=prop_id_val,
+            actor_id=user_id_str,
+            actor_name=actor_name,
+            actor_role=user_role,
+            details={"visit_id": visit_id, "enquiry_id": enquiry["enquiry_id"], "customer_name": enquiry.get("customer_name"), "message": f"Visit {visit_id} scheduled for {enquiry.get('customer_name')}"},
+        )
 
     return await visit_doc_to_response(db, visit_doc)
 
@@ -231,7 +273,7 @@ async def list_visits(
     elif claim_status:
         query["claim_status"] = claim_status
 
-    if my_visits or (user_role == "executive" and not open_claims_only and not claim_status):
+    if my_visits or (user_role in ("executive", "field_executive") and not open_claims_only and not claim_status):
         # Executive default or explicit my_visits
         query["$or"] = [
             {"assigned_to": user_id_str},
@@ -392,6 +434,15 @@ async def complete_visit(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
 
+    if not (payload.outcome and payload.outcome.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please select a visit outcome before completing the visit.",
+        )
+
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "executive")
+
     updated_doc = await db.visits.find_one_and_update(
         {"_id": doc["_id"]},
         {
@@ -432,15 +483,52 @@ async def complete_visit(
                 entity_id=doc["visit_id"],
             )
 
-    await db.activity_events.insert_one({
-        "event_type": "visit.completed",
-        "entity_type": "visit",
-        "entity_id": doc["visit_id"],
-        "actor_id": user_id_str,
-        "actor_role": current_user.get("role", "executive"),
-        "details": {"outcome": payload.outcome, "remarks": payload.remarks},
-        "created_at": now,
-    })
+    await log_activity(
+        db=db,
+        event_type="visit.completed",
+        entity_type="visit",
+        entity_id=doc["visit_id"],
+        actor_id=user_id_str,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"outcome": payload.outcome, "remarks": payload.remarks},
+    )
+    await log_activity(
+        db=db,
+        event_type="visit.completed",
+        entity_type="enquiry",
+        entity_id=doc["enquiry_id"],
+        actor_id=user_id_str,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"visit_id": doc["visit_id"], "property_id": doc.get("property_id"), "outcome": payload.outcome, "remarks": payload.remarks, "message": f"Visit {doc['visit_id']} completed: {payload.outcome}"},
+    )
+    if doc.get("property_id") and doc["property_id"] != "OTHER":
+        await log_activity(
+            db=db,
+            event_type="visit.completed",
+            entity_type="property",
+            entity_id=doc["property_id"],
+            actor_id=user_id_str,
+            actor_name=actor_name,
+            actor_role=actor_role,
+            details={"visit_id": doc["visit_id"], "enquiry_id": doc.get("enquiry_id"), "outcome": payload.outcome, "message": f"Visit {doc['visit_id']} completed: {payload.outcome}"},
+        )
+
+    # Notify Executive to schedule a Meeting if Field Sales / user marked Ready for Meeting or Interested
+    if any(k in outcome_str for k in ["meeting", "interested", "ready"]):
+        enquiry = await get_enquiry_doc(db, doc["enquiry_id"])
+        exec_id = (enquiry or {}).get("claimed_by") or (enquiry or {}).get("assigned_to") or (enquiry or {}).get("created_by")
+        if exec_id and exec_id != user_id_str:
+            await create_in_app_notification(
+                db=db,
+                user_id=exec_id,
+                title=f"Schedule Meeting: {doc.get('customer_name')}",
+                body=f"{actor_name} marked visit {doc['visit_id']} as '{payload.outcome}'. Please schedule a meeting with the client.",
+                notification_type="meeting_requested",
+                entity_type="enquiry",
+                entity_id=doc["enquiry_id"],
+            )
 
     await broadcast_notification(
         db=db,
@@ -469,6 +557,15 @@ async def reschedule_visit(
     doc = await get_visit_doc(db, visit_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+
+    if not (payload.outcome and payload.outcome.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please select a visit outcome before completing the visit.",
+        )
+
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "executive")
 
     new_sched_utc = payload.new_scheduled_at.replace(tzinfo=timezone.utc) if payload.new_scheduled_at.tzinfo is None else payload.new_scheduled_at.astimezone(timezone.utc)
 
@@ -526,6 +623,15 @@ async def cancel_visit(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
 
+    if not (payload.outcome and payload.outcome.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please select a visit outcome before completing the visit.",
+        )
+
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "executive")
+
     updated_doc = await db.visits.find_one_and_update(
         {"_id": doc["_id"]},
         {
@@ -575,6 +681,15 @@ async def reassign_visit(
     doc = await get_visit_doc(db, visit_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+
+    if not (payload.outcome and payload.outcome.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please select a visit outcome before completing the visit.",
+        )
+
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "executive")
 
     # Verify target executive exists
     target_user = await db.users.find_one({
@@ -847,9 +962,9 @@ async def abort_deal_from_visit(
 @router.delete("/{visit_id}", status_code=status.HTTP_200_OK)
 async def delete_visit(
     visit_id: str,
-    current_user: dict = Depends(require_roles(["super_admin"])),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
-    """Super Admin only permanent deletion of a visit."""
+    """Super Admin and Admin permanent deletion of a visit."""
     db = get_database()
     doc = await get_visit_doc(db, visit_id)
     if not doc:
@@ -879,4 +994,64 @@ async def delete_visit(
     )
 
     return {"detail": f"Visit '{doc['visit_id']}' permanently deleted by Super Admin."}
+
+
+@router.post("/{visit_id}/confirm", response_model=VisitResponse)
+async def confirm_visit(
+    visit_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Confirm a scheduled or rescheduled visit."""
+    db = get_database()
+    now = datetime.now(timezone.utc)
+    doc = await get_visit_doc(db, visit_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+
+    updated_doc = await db.visits.find_one_and_update(
+        {"_id": doc["_id"]},
+        {"$set": {"status": "confirmed", "confirmed_at": now, "updated_at": now}},
+        return_document=ReturnDocument.AFTER,
+    )
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    await log_activity(
+        db=db,
+        event_type="visit.confirmed",
+        entity_type="visit",
+        entity_id=doc["visit_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=actor_name,
+        actor_role=current_user.get("role", "executive"),
+        details={"visit_id": doc["visit_id"], "enquiry_id": doc.get("enquiry_id"), "property_id": doc.get("property_id")},
+    )
+    return await visit_doc_to_response(db, updated_doc)
+
+
+@router.get("/{visit_id}/timeline")
+async def get_visit_timeline(
+    visit_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Return full activity timeline for a specific visit."""
+    db = get_database()
+    doc = await get_visit_doc(db, visit_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+
+    events = await db.activity_events.find(
+        {"entity_type": "visit", "entity_id": doc["visit_id"]}
+    ).sort("created_at", -1).to_list(length=100)
+
+    items = []
+    for ev in events:
+        items.append({
+            "id": str(ev["_id"]),
+            "event_type": ev.get("event_type"),
+            "actor_id": ev.get("actor_id"),
+            "actor_name": ev.get("actor_name") or ev.get("actor_role", "User"),
+            "actor_role": ev.get("actor_role"),
+            "details": ev.get("details", {}),
+            "created_at": ensure_utc(ev.get("created_at")),
+        })
+    return {"visit_id": doc["visit_id"], "items": items, "total": len(items)}
 

@@ -38,6 +38,27 @@ class PropertyBase(BaseModel):
     status: Literal["available", "rented", "sold", "reserved", "under_negotiation", "archived"] = "available"
     notes: Optional[str] = None
 
+    # Physical Specs, Furnishing, Source & Brokerage
+    area_sqft: Optional[float] = Field(None, ge=0)
+    furnishing: Optional[str] = None
+    referred_by: Optional[str] = None
+    generated_via: Optional[str] = None
+    owner_giving_brokerage: bool = True
+
+    # Verification & Media
+    property_images: List[str] = Field(default_factory=list)
+    live_video_recorded: bool = False
+    live_video_url: Optional[str] = None
+    is_verified: bool = False
+
+    # Priority & 7/15-Day Guarantee Policy
+    priority_status: Literal["normal", "high"] = "normal"
+    policy_plan: Literal["none", "7_days", "15_days"] = "none"
+    policy_agreement_signed: bool = False
+    policy_token_amount: Optional[float] = Field(None, ge=0)
+    policy_token_status: Literal["none", "collected_refundable", "refunded", "forfeited_client_fault"] = "none"
+    policy_start_date: Optional[datetime] = None
+
     @field_validator("owner_name")
     @classmethod
     def validate_owner_name(cls, v: str) -> str:
@@ -83,6 +104,21 @@ class PropertyUpdate(BaseModel):
     tenant_type: Optional[str] = None
     status: Optional[Literal["available", "rented", "sold", "reserved", "under_negotiation", "archived"]] = None
     notes: Optional[str] = None
+    area_sqft: Optional[float] = Field(None, ge=0)
+    furnishing: Optional[str] = None
+    referred_by: Optional[str] = None
+    generated_via: Optional[str] = None
+    owner_giving_brokerage: Optional[bool] = None
+    property_images: Optional[List[str]] = None
+    live_video_recorded: Optional[bool] = None
+    live_video_url: Optional[str] = None
+    is_verified: Optional[bool] = None
+    priority_status: Optional[Literal["normal", "high"]] = None
+    policy_plan: Optional[Literal["none", "7_days", "15_days"]] = None
+    policy_agreement_signed: Optional[bool] = None
+    policy_token_amount: Optional[float] = Field(None, ge=0)
+    policy_token_status: Optional[Literal["none", "collected_refundable", "refunded", "forfeited_client_fault"]] = None
+    policy_start_date: Optional[datetime] = None
 
     @field_validator("owner_name")
     @classmethod
@@ -112,9 +148,13 @@ class PropertyUpdate(BaseModel):
 class PropertyResponse(PropertyBase):
     id: str
     property_id: str = Field(..., description="5 uppercase letters + 3 digits, e.g. ABCDE123")
+    display_prop_id: Optional[str] = None
     society_name: str
     owner_phone_normalized: str
     agent_phone_normalized: Optional[str] = None
+    verified_by: Optional[str] = None
+    verified_by_name: Optional[str] = None
+    verified_at: Optional[datetime] = None
     created_by: str
     created_by_name: Optional[str] = None
     updated_by: Optional[str] = None

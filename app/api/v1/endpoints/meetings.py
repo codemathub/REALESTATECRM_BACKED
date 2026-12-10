@@ -1,0 +1,348 @@
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+
+from backend.app.api.v1.endpoints.enquiries import get_enquiry_doc
+from backend.app.api.v1.endpoints.properties import get_property_doc
+from backend.app.core.database import get_database
+from backend.app.core.datetime_utils import ensure_utc
+from backend.app.core.deps import get_current_user, require_roles
+from backend.app.schemas.meeting import (
+    MeetingCompleteRequest,
+    MeetingCreate,
+    MeetingListResponse,
+    MeetingRescheduleRequest,
+    MeetingResponse,
+)
+from backend.app.services.property_service import log_activity
+from backend.app.services.sequence_service import generate_meeting_id
+
+router = APIRouter()
+
+
+def _serialize_meeting(doc: Dict[str, Any]) -> MeetingResponse:
+    return MeetingResponse(
+        id=doc["id"],
+        enquiry_id=doc["enquiry_id"],
+        customer_id=doc.get("customer_id"),
+        customer_name=doc.get("customer_name"),
+        customer_phone=doc.get("customer_phone"),
+        property_id=doc["property_id"],
+        property_label=doc.get("property_label"),
+        visit_id=doc.get("visit_id"),
+        scheduled_at=ensure_utc(doc["scheduled_at"]),
+        location=doc.get("location"),
+        notes=doc.get("notes"),
+        status=doc.get("status", "scheduled"),
+        outcome_reason=doc.get("outcome_reason"),
+        reschedule_reason=doc.get("reschedule_reason"),
+        rescheduled_count=doc.get("rescheduled_count", 0),
+        scheduled_by_id=doc["scheduled_by_id"],
+        scheduled_by_name=doc["scheduled_by_name"],
+        completed_by_id=doc.get("completed_by_id"),
+        completed_by_name=doc.get("completed_by_name"),
+        completed_at=ensure_utc(doc["completed_at"]) if doc.get("completed_at") else None,
+        created_at=ensure_utc(doc["created_at"]),
+        updated_at=ensure_utc(doc["updated_at"]),
+    )
+
+
+@router.get("", response_model=MeetingListResponse)
+async def list_meetings(
+    enquiry_id: Optional[str] = Query(None),
+    property_id: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    db = get_database()
+    role = current_user.get("role")
+    if role == "field_executive":
+        return MeetingListResponse(items=[], total=0)
+
+    query: Dict[str, Any] = {}
+    if enquiry_id:
+        query["enquiry_id"] = enquiry_id
+    if property_id:
+        query["property_id"] = property_id.upper()
+    if status_filter:
+        query["status"] = status_filter
+    if role == "executive":
+        query["scheduled_by_id"] = str(current_user["_id"])
+
+    docs = await db.meetings.find(query).sort("scheduled_at", -1).to_list(length=500)
+    return MeetingListResponse(items=[_serialize_meeting(d) for d in docs], total=len(docs))
+
+
+@router.post("", response_model=MeetingResponse, status_code=status.HTTP_201_CREATED)
+async def schedule_meeting(
+    payload: MeetingCreate,
+    current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin", "executive"])),
+):
+    db = get_database()
+    enquiry = await get_enquiry_doc(db, payload.enquiry_id)
+    if not enquiry:
+        raise HTTPException(status_code=404, detail="Enquiry not found")
+
+    prop = await get_property_doc(db, payload.property_id)
+    if not prop:
+        raise HTTPException(status_code=404, detail="Property not found")
+
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "executive")
+
+    if actor_role == "executive":
+        owner_id = enquiry.get("claimed_by") or enquiry.get("assigned_to")
+        if owner_id and owner_id != actor_id:
+            raise HTTPException(status_code=403, detail="This enquiry is locked to another executive")
+
+    enq_id = enquiry["enquiry_id"]
+    prop_id = prop["property_id"]
+
+    # Duplicate Meeting Guard: cannot schedule >1 active meeting for the same property and same customer/enquiry
+    active_statuses = ["scheduled", "rescheduled"]
+    dup_filter: Dict[str, Any] = {
+        "property_id": prop_id,
+        "status": {"$in": active_statuses},
+    }
+    if enquiry.get("customer_id"):
+        dup_filter["$or"] = [
+            {"customer_id": enquiry["customer_id"]},
+            {"enquiry_id": enq_id},
+        ]
+    else:
+        dup_filter["enquiry_id"] = enq_id
+
+    existing = await db.meetings.find_one(dup_filter)
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"An active meeting ({existing['id']}) is already scheduled for this customer and property.",
+        )
+
+    now = datetime.now(timezone.utc)
+    meeting_id = await generate_meeting_id(db)
+    prop_label = prop.get("display_prop_id") or f"{prop.get('society_name', '')} {prop.get('unit_number', '')}".strip() or prop_id
+
+    doc = {
+        "id": meeting_id,
+        "enquiry_id": enq_id,
+        "customer_id": enquiry.get("customer_id"),
+        "customer_name": enquiry.get("customer_name"),
+        "customer_phone": enquiry.get("customer_phone"),
+        "property_id": prop_id,
+        "property_label": prop_label,
+        "visit_id": payload.visit_id,
+        "scheduled_at": ensure_utc(payload.scheduled_at),
+        "location": payload.location or prop.get("society_name"),
+        "notes": payload.notes,
+        "status": "scheduled",
+        "outcome_reason": None,
+        "reschedule_reason": None,
+        "rescheduled_count": 0,
+        "scheduled_by_id": actor_id,
+        "scheduled_by_name": actor_name,
+        "completed_by_id": None,
+        "completed_by_name": None,
+        "completed_at": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    await db.meetings.insert_one(doc)
+
+    await db.enquiries.update_one(
+        {"enquiry_id": enq_id},
+        {"$set": {"status": "meeting_scheduled", "updated_at": now}},
+    )
+
+    msg = f"Meeting {meeting_id} scheduled for {doc.get('customer_name') or enq_id} on property {prop_label}"
+    await log_activity(
+        db=db,
+        event_type="meeting.scheduled",
+        entity_type="enquiry",
+        entity_id=enq_id,
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": meeting_id, "property_id": prop_id, "scheduled_at": doc["scheduled_at"].isoformat(), "message": msg},
+    )
+    await log_activity(
+        db=db,
+        event_type="meeting.scheduled",
+        entity_type="property",
+        entity_id=prop_id,
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": meeting_id, "enquiry_id": enq_id, "customer_name": doc.get("customer_name"), "message": msg},
+    )
+
+    return _serialize_meeting(doc)
+
+
+@router.post("/{meeting_id}/reschedule", response_model=MeetingResponse)
+async def reschedule_meeting(
+    meeting_id: str,
+    payload: MeetingRescheduleRequest,
+    current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin", "executive"])),
+):
+    db = get_database()
+    meeting = await db.meetings.find_one({"id": meeting_id})
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    if meeting.get("status") in ("deal_closed", "meeting_fail", "cancelled"):
+        raise HTTPException(status_code=400, detail="Cannot reschedule a completed or cancelled meeting")
+
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "executive")
+
+    if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id:
+        raise HTTPException(status_code=403, detail="Only the executive who scheduled this meeting or Admin can reschedule it")
+
+    now = datetime.now(timezone.utc)
+    new_count = int(meeting.get("rescheduled_count", 0)) + 1
+    await db.meetings.update_one(
+        {"id": meeting_id},
+        {
+            "$set": {
+                "scheduled_at": ensure_utc(payload.scheduled_at),
+                "reschedule_reason": payload.reason.strip(),
+                "status": "rescheduled",
+                "rescheduled_count": new_count,
+                "updated_at": now,
+            }
+        },
+    )
+    updated = await db.meetings.find_one({"id": meeting_id})
+
+    msg = f"Meeting {meeting_id} rescheduled: {payload.reason.strip()}"
+    await log_activity(
+        db=db,
+        event_type="meeting.rescheduled",
+        entity_type="enquiry",
+        entity_id=meeting["enquiry_id"],
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": meeting_id, "reason": payload.reason.strip(), "message": msg},
+    )
+    await log_activity(
+        db=db,
+        event_type="meeting.rescheduled",
+        entity_type="property",
+        entity_id=meeting["property_id"],
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": meeting_id, "enquiry_id": meeting["enquiry_id"], "reason": payload.reason.strip(), "message": msg},
+    )
+    return _serialize_meeting(updated)
+
+
+@router.post("/{meeting_id}/complete", response_model=MeetingResponse)
+async def complete_meeting(
+    meeting_id: str,
+    payload: MeetingCompleteRequest,
+    current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin", "executive"])),
+):
+    db = get_database()
+    meeting = await db.meetings.find_one({"id": meeting_id})
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    if meeting.get("status") in ("deal_closed", "meeting_fail", "cancelled"):
+        raise HTTPException(status_code=400, detail="Meeting is already completed")
+
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "executive")
+
+    if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id:
+        raise HTTPException(status_code=403, detail="Only the executive who scheduled this meeting or Admin can complete it")
+
+    if payload.outcome == "meeting_fail" and not (payload.reason and payload.reason.strip()):
+        raise HTTPException(status_code=400, detail="Please enter a reason when marking a meeting as failed")
+
+    now = datetime.now(timezone.utc)
+    await db.meetings.update_one(
+        {"id": meeting_id},
+        {
+            "$set": {
+                "status": payload.outcome,
+                "outcome_reason": payload.reason.strip() if payload.reason else None,
+                "notes": payload.notes or meeting.get("notes"),
+                "completed_by_id": actor_id,
+                "completed_by_name": actor_name,
+                "completed_at": now,
+                "updated_at": now,
+            }
+        },
+    )
+    updated = await db.meetings.find_one({"id": meeting_id})
+
+    event_type = "meeting.deal_closed" if payload.outcome == "deal_closed" else "meeting.failed"
+    msg = (
+        f"Meeting {meeting_id} completed: Deal Close selected"
+        if payload.outcome == "deal_closed"
+        else f"Meeting {meeting_id} marked Failed: {payload.reason}"
+    )
+    await log_activity(
+        db=db,
+        event_type=event_type,
+        entity_type="enquiry",
+        entity_id=meeting["enquiry_id"],
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": meeting_id, "outcome": payload.outcome, "reason": payload.reason, "message": msg},
+    )
+    await log_activity(
+        db=db,
+        event_type=event_type,
+        entity_type="property",
+        entity_id=meeting["property_id"],
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": meeting_id, "enquiry_id": meeting["enquiry_id"], "outcome": payload.outcome, "reason": payload.reason, "message": msg},
+    )
+    return _serialize_meeting(updated)
+
+
+@router.delete("/{meeting_id}", status_code=status.HTTP_200_OK)
+async def delete_meeting(
+    meeting_id: str,
+    current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    meeting = await db.meetings.find_one({"id": meeting_id})
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+
+    await db.meetings.delete_one({"id": meeting_id})
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "admin")
+    msg = f"Meeting {meeting_id} deleted by {actor_name}"
+    await log_activity(
+        db=db,
+        event_type="meeting.deleted",
+        entity_type="enquiry",
+        entity_id=meeting["enquiry_id"],
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": meeting_id, "property_id": meeting["property_id"], "message": msg},
+    )
+    await log_activity(
+        db=db,
+        event_type="meeting.deleted",
+        entity_type="property",
+        entity_id=meeting["property_id"],
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": meeting_id, "enquiry_id": meeting["enquiry_id"], "message": msg},
+    )
+    return {"message": f"Meeting {meeting_id} deleted", "id": meeting_id}

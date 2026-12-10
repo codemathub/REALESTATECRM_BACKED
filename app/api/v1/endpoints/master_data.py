@@ -18,6 +18,7 @@ VALID_CATEGORIES = [
     "lead_source",
     "customer_type",
     "maintenance_mode",
+    "furnishing",
 ]
 
 

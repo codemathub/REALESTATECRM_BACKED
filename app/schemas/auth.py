@@ -48,7 +48,7 @@ class InviteUserRequest(BaseModel):
     full_name: str = Field(..., min_length=2)
     email: EmailStr
     mobile: str = Field(..., min_length=8)
-    role: str = Field(..., description="admin or executive")
+    role: str = Field(..., description="admin, executive, or field_executive")
 
 
 class InviteUserResponse(BaseModel):
@@ -85,7 +85,7 @@ class DirectUserCreateRequest(BaseModel):
     full_name: str = Field(..., min_length=2)
     email: EmailStr
     password: str = Field(..., min_length=6, description="Initial login password")
-    role: str = Field(..., description="admin or executive")
+    role: str = Field(..., description="admin, executive, or field_executive")
     mobile: Optional[str] = Field(None, min_length=8)
 
 

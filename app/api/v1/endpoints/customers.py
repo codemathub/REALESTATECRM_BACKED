@@ -558,9 +558,9 @@ async def add_customer_followup(
 @router.delete("/{customer_id}", status_code=status.HTTP_200_OK)
 async def delete_customer(
     customer_id: str,
-    current_user: dict = Depends(require_roles(["super_admin"])),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
-    """Super Admin only permanent deletion."""
+    """Super Admin and Admin permanent deletion."""
     db = get_database()
     doc = await get_customer_doc(db, customer_id)
     if not doc:

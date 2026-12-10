@@ -53,3 +53,9 @@ async def generate_property_id(db: AsyncIOMotorDatabase) -> str:
     seq = await get_next_sequence_value(db, "property_id")
     return f"PROP{seq:05d}"
 
+
+async def generate_meeting_id(db: AsyncIOMotorDatabase) -> str:
+    """Generate sequential Meeting ID e.g. MET00001."""
+    seq = await get_next_sequence_value(db, "meeting_id")
+    return f"MET{seq:05d}"
+

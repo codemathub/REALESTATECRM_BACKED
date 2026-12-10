@@ -5,9 +5,11 @@ from pydantic import BaseModel, Field
 
 class VisitCreate(BaseModel):
     enquiry_id: str = Field(..., description="Target Enquiry ID (e.g. ENQ00001)")
-    property_id: str = Field(..., description="Target 8-char Property ID (e.g. ABCDE123)")
+    property_id: str = Field(..., description="Target 8-char Property ID (e.g. ABCDE123) or 'OTHER'")
     scheduled_at: datetime = Field(..., description="Scheduled visit date and time")
-    assigned_to: Optional[str] = Field(None, description="Directly assigned Executive User ID (optional)")
+    assigned_to: Optional[str] = Field(None, description="Directly assigned Executive / Field Sales User ID (optional)")
+    visit_mode: Optional[Literal["assign", "self", "open"]] = Field("self", description="assign | self | open")
+    external_property_label: Optional[str] = Field(None, max_length=250, description="Society/property label when property_id is OTHER")
     notes: Optional[str] = Field(None, max_length=1000, description="Visit prep or client notes")
 
 
@@ -49,7 +51,10 @@ class VisitResponse(BaseModel):
     claimed_by: Optional[str] = None
     claimed_by_name: Optional[str] = None
     claimed_at: Optional[datetime] = None
-    status: Literal["scheduled", "in_progress", "completed", "rescheduled", "cancelled"]
+    status: Literal["scheduled", "confirmed", "in_progress", "completed", "rescheduled", "cancelled"]
+    confirmed_at: Optional[datetime] = None
+    visit_mode: Optional[str] = None
+    external_property_label: Optional[str] = None
     outcome: Optional[str] = None
     remarks: Optional[str] = None
     reschedule_reason: Optional[str] = None

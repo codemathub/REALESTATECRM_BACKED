@@ -22,20 +22,36 @@ ACTION_LABELS = {
     "auth.failed": "Failed Login Attempt",
     "property.created": "Property Listed",
     "property.updated": "Property Details Updated",
+    "property.verified": "Property Verified",
     "property.archived": "Property Archived",
     "property.unarchived": "Property Restored",
     "property.deleted": "Property Permanently Deleted",
+    "policy.updated": "7/15-Day Policy Updated",
     "customer.created": "Client Profile Registered",
     "customer.updated": "Client Details Updated",
     "customer.deleted": "Customer Permanently Deleted",
     "enquiry.created": "New Enquiry Logged",
+    "enquiry.claimed": "Enquiry Claimed & Locked",
+    "enquiry.reassigned": "Enquiry Reassigned",
     "enquiry.status_updated": "Enquiry Status Changed",
     "enquiry.deleted": "Enquiry Permanently Deleted",
     "visit.scheduled": "Site Visit Scheduled",
+    "visit.confirmed": "Site Visit Confirmed",
+    "visit.rescheduled": "Site Visit Rescheduled",
     "visit.completed": "Site Visit Completed",
     "visit.claimed": "Site Visit Claimed",
     "visit.cancelled": "Site Visit Cancelled",
     "visit.deleted": "Site Visit Permanently Deleted",
+    "meeting.scheduled": "Meeting Scheduled",
+    "meeting.rescheduled": "Meeting Rescheduled",
+    "meeting.deal_closed": "Meeting: Deal Closed",
+    "meeting.failed": "Meeting Failed",
+    "meeting.deleted": "Meeting Deleted",
+    "deal.closing_started": "Deal Moved to Closing",
+    "deal.checklist_updated": "Closing Checklist Updated",
+    "deal.closed": "Deal Finalized & Closed",
+    "deal.tenure_voided": "Deal Tenure Voided",
+    "deal.deleted": "Deal Deleted",
     "directive.created": "Directive Dispatched",
     "directive.completed": "Directive Completed",
     "directive.cancelled": "Directive Cancelled",
@@ -146,12 +162,28 @@ async def get_audit_logs(
     search: Optional[str] = None,
     event_type: Optional[str] = None,
     entity_type: Optional[str] = None,
+    category: Optional[str] = None,
     limit: int = Query(default=100, ge=1, le=500),
     skip: int = Query(default=0, ge=0),
     current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     db = get_database()
     query = {}
+
+    if category:
+        cat = category.lower()
+        if cat == "enquiry":
+            query["entity_type"] = "enquiry"
+        elif cat == "properties":
+            query["entity_type"] = "property"
+        elif cat == "users":
+            query["actor_role"] = {"$in": ["executive", "field_executive"]}
+        elif cat == "admin":
+            query["actor_role"] = {"$in": ["admin", "super_admin"]}
+        elif cat == "policy":
+            query["event_type"] = {"$regex": r"^policy\."}
+        elif cat == "deletions":
+            query["event_type"] = {"$regex": r"\.deleted$"}
 
     if event_type:
         if event_type == "deletions":

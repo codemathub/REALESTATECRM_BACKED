@@ -47,6 +47,12 @@ class ExecutivePerformanceItem(BaseModel):
     closed_deals: int
     total_deal_volume: float
     conversion_rate: float
+    inventories_added: int = 0
+    enquiries_added: int = 0
+    followups_done: int = 0
+    visits_claimed: int = 0
+    tasks_completed: int = 0
+    deals_failed: int = 0
 
 
 class ExecutivePerformanceResponse(BaseModel):

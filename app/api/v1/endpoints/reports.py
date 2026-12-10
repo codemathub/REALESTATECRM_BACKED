@@ -120,8 +120,8 @@ async def get_executive_performance(
     now = datetime.now(timezone.utc)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    # Fetch all executives and branch admins
-    users_cursor = db.users.find({"role": {"$in": ["executive", "admin"]}}).sort("full_name", 1)
+    # Fetch all executives, field executives, and branch admins
+    users_cursor = db.users.find({"role": {"$in": ["executive", "field_executive", "admin"]}}).sort("full_name", 1)
     staff_members = await users_cursor.to_list(100)
 
     items: List[ExecutivePerformanceItem] = []
@@ -132,35 +132,50 @@ async def get_executive_performance(
         email = staff.get("email", "")
         role = staff.get("role", "executive")
 
-        # 1. Enquiries assigned
+        # 1. Enquiries assigned / added
         enqs_count = await db.enquiries.count_documents({
-            "$or": [{"responsible_employee_id": u_id}, {"created_by": u_id}]
+            "$or": [{"responsible_employee_id": u_id}, {"claimed_by": u_id}, {"created_by": u_id}]
         })
+        enquiries_added = await db.enquiries.count_documents({"created_by": u_id})
+        inventories_added = await db.properties.count_documents({"created_by": u_id})
 
-        # 2. Visits completed
+        # 2. Visits claimed & completed
+        visits_claimed = await db.visits.count_documents({"claimed_by": u_id})
         visits_completed = await db.visits.count_documents({
-            "assigned_to": u_id,
+            "$or": [{"assigned_to": u_id}, {"claimed_by": u_id}],
             "status": "completed",
         })
 
-        # 3. Overdue follow-ups
+        # 3. Follow-ups done & overdue
+        followups_done = await db.followups.count_documents({
+            "$or": [{"responsible_employee": u_id}, {"created_by": u_id}],
+            "status": "completed",
+        })
         overdue_fol = await db.followups.count_documents({
             "responsible_employee": u_id,
             "scheduled_at": {"$lt": today_start},
             "status": {"$in": ["scheduled", "due", "missed"]},
         })
 
-        # 4. Pending tasks
+        # 4. Tasks pending & completed
         pending_tasks = await db.tasks.count_documents({
             "assigned_to": u_id,
             "status": {"$in": ["pending", "acknowledged", "in_progress"]},
         })
+        tasks_completed = await db.tasks.count_documents({
+            "assigned_to": u_id,
+            "status": "completed",
+        })
 
-        # 5. Closed deals & total deal volume
-        deals_cursor = db.deals.find({"responsible_executive_id": u_id})
-        deals_list = await deals_cursor.to_list(100)
+        # 5. Closed deals, failed meetings, & total deal volume
+        deals_cursor = db.deals.find({"responsible_executive_id": u_id, "deal_stage": {"$ne": "voided"}})
+        deals_list = await deals_cursor.to_list(200)
         closed_deals_count = len(deals_list)
         total_volume = sum(float(d.get("deal_amount", 0.0)) for d in deals_list)
+        deals_failed = await db.meetings.count_documents({
+            "$or": [{"scheduled_by_id": u_id}, {"completed_by_id": u_id}],
+            "status": "meeting_fail",
+        })
 
         # 6. Conversion rate
         conv_rate = (closed_deals_count / enqs_count * 100) if enqs_count > 0 else 0.0
@@ -171,7 +186,7 @@ async def get_executive_performance(
                 user_id=u_id,
                 name=name,
                 email=email,
-                role=role.capitalize(),
+                role=role.replace("_", " ").title(),
                 assigned_enquiries=enqs_count,
                 completed_visits=visits_completed,
                 overdue_followups=overdue_fol,
@@ -179,6 +194,12 @@ async def get_executive_performance(
                 closed_deals=closed_deals_count,
                 total_deal_volume=total_volume,
                 conversion_rate=round(conv_rate, 1),
+                inventories_added=inventories_added,
+                enquiries_added=enquiries_added,
+                followups_done=followups_done,
+                visits_claimed=visits_claimed,
+                tasks_completed=tasks_completed,
+                deals_failed=deals_failed,
             )
         )
 
@@ -189,6 +210,35 @@ async def get_executive_performance(
         items=items,
         total_executives=len(items),
     )
+
+
+@router.get("/revenue")
+async def get_revenue_breakdown(
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    """Daily, Weekly, Monthly, and Yearly revenue breakdown from non-voided deals."""
+    db = get_database()
+    now = datetime.now(timezone.utc)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_start = today_start - timedelta(days=now.weekday())
+    month_start = today_start.replace(day=1)
+    year_start = today_start.replace(month=1, day=1)
+
+    async def _sum_since(dt_start: datetime):
+        docs = await db.deals.find(
+            {"created_at": {"$gte": dt_start}, "deal_stage": {"$ne": "voided"}}
+        ).to_list(1000)
+        total = sum(float(d.get("deal_amount", 0.0)) for d in docs)
+        rent = sum(float(d.get("deal_amount", 0.0)) for d in docs if d.get("transaction_type") == "rent")
+        sale = sum(float(d.get("deal_amount", 0.0)) for d in docs if d.get("transaction_type") == "sale")
+        return {"total": total, "rent": rent, "sale": sale, "count": len(docs)}
+
+    return {
+        "daily": await _sum_since(today_start),
+        "weekly": await _sum_since(week_start),
+        "monthly": await _sum_since(month_start),
+        "yearly": await _sum_since(year_start),
+    }
 
 
 @router.get("/drilldown", response_model=DrilldownResponse)

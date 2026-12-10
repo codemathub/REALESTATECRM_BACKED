@@ -53,12 +53,20 @@ def enquiry_doc_to_response(doc: dict) -> EnquiryResponse:
         budget_max=float(doc.get("budget_max", 0.0)),
         maintenance_preference=doc.get("maintenance_preference", "included"),
         tenant_type=doc.get("tenant_type", "Family"),
+        furnishing=doc.get("furnishing"),
+        move_in_date=doc.get("move_in_date"),
         priority=doc.get("priority", "warm"),
         lead_source=doc.get("lead_source"),
         status=doc.get("status", "new"),
         abort_reason=doc.get("abort_reason"),
         responsible_employee_id=doc.get("responsible_employee_id"),
         responsible_employee_name=doc.get("responsible_employee_name"),
+        claimed_by=str(doc["claimed_by"]) if doc.get("claimed_by") else None,
+        claimed_by_name=doc.get("claimed_by_name"),
+        claimed_at=ensure_utc(doc.get("claimed_at")),
+        is_locked=bool(doc.get("is_locked", False)),
+        reassigned_at=ensure_utc(doc.get("reassigned_at")),
+        reassigned_from_name=doc.get("reassigned_from_name"),
         notes=doc.get("notes"),
         last_followup_at=ensure_utc(doc.get("last_followup_at")),
         next_followup_at=ensure_utc(doc.get("next_followup_at")),
@@ -81,14 +89,48 @@ async def list_enquiries(
     priority: Optional[str] = None,
     min_budget: Optional[float] = Query(None, ge=0),
     max_budget: Optional[float] = Query(None, ge=0),
+    claim_filter: Optional[str] = Query(None, description="unclaimed | mine | all"),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     active_only: Optional[bool] = Query(None, description="Filter only active enquiries"),
     current_user: dict = Depends(get_current_user),
 ):
-    """PRD REQ-ENQ-01: Query and filter company customer enquiries."""
+    """Query and filter customer enquiries with role-based visibility and claim filtering."""
     db = get_database()
+    role = (current_user.get("role") or "executive").lower()
+    user_id_str = str(current_user["_id"])
+
+    if role == "field_executive":
+        return EnquiryListResponse(items=[], total=0, page=page, limit=limit, pages=0)
+
     query: dict = {}
+
+    if role == "executive":
+        if claim_filter == "unclaimed":
+            query["$and"] = [
+                {"$or": [{"claimed_by": None}, {"claimed_by": {"$exists": False}}]},
+                {"$or": [{"responsible_employee_id": None}, {"responsible_employee_id": {"$exists": False}}]},
+            ]
+        elif claim_filter == "mine":
+            query["$or"] = [{"claimed_by": user_id_str}, {"responsible_employee_id": user_id_str}]
+        else:
+            query["$or"] = [
+                {"claimed_by": user_id_str},
+                {"responsible_employee_id": user_id_str},
+                {
+                    "$and": [
+                        {"$or": [{"claimed_by": None}, {"claimed_by": {"$exists": False}}]},
+                        {"$or": [{"responsible_employee_id": None}, {"responsible_employee_id": {"$exists": False}}]},
+                    ]
+                },
+            ]
+    elif claim_filter == "unclaimed":
+        query["$and"] = [
+            {"$or": [{"claimed_by": None}, {"claimed_by": {"$exists": False}}]},
+            {"$or": [{"responsible_employee_id": None}, {"responsible_employee_id": {"$exists": False}}]},
+        ]
+    elif claim_filter == "mine":
+        query["$or"] = [{"claimed_by": user_id_str}, {"responsible_employee_id": user_id_str}]
 
     if customer_id:
         query["customer_id"] = customer_id
@@ -182,7 +224,42 @@ async def create_enquiry(
     doc["created_at"] = now
     doc["updated_at"] = now
 
+    if doc.get("responsible_employee_id"):
+        emp = await db.users.find_one({"_id": ObjectId(doc["responsible_employee_id"])}) if ObjectId.is_valid(str(doc["responsible_employee_id"])) else None
+        doc["responsible_employee_name"] = (emp or {}).get("full_name")
+        doc["claimed_by"] = str(doc["responsible_employee_id"])
+        doc["claimed_by_name"] = (emp or {}).get("full_name")
+        doc["claimed_at"] = now
+        doc["is_locked"] = True
+    else:
+        doc["claimed_by"] = None
+        doc["claimed_by_name"] = None
+        doc["claimed_at"] = None
+        doc["is_locked"] = False
+
     result = await db.enquiries.insert_one(doc)
+    doc["_id"] = result.inserted_id
+
+    if not doc.get("is_locked"):
+        await broadcast_notification(
+            db=db,
+            target_roles=["executive"],
+            title=f"New Unclaimed Lead: {customer['name']}",
+            body=f"Looking for {enq_in.looking_for} ({enq_in.transaction_type.upper()}). Tap to claim this lead!",
+            notification_type="lead_unclaimed",
+            entity_type="enquiry",
+            entity_id=enquiry_id,
+        )
+    elif doc.get("responsible_employee_id") and str(doc["responsible_employee_id"]) != str(current_user["_id"]):
+        await create_in_app_notification(
+            db=db,
+            user_id=str(doc["responsible_employee_id"]),
+            title=f"New Lead Assigned: {customer['name']}",
+            body=f"Assigned by {current_user.get('full_name', 'Admin')}: {enq_in.looking_for} ({enq_in.transaction_type.upper()})",
+            notification_type="lead_assigned",
+            entity_type="enquiry",
+            entity_id=enquiry_id,
+        )
     doc["_id"] = result.inserted_id
 
     # Broadcast notification to admins and staff
@@ -228,6 +305,136 @@ async def get_enquiry(
     return enquiry_doc_to_response(doc)
 
 
+@router.post("/{enquiry_id}/claim", response_model=EnquiryResponse, summary="Claim an unclaimed enquiry and lock it to the user")
+async def claim_enquiry(
+    enquiry_id: str,
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
+):
+    db = get_database()
+    doc = await get_enquiry_doc(db, enquiry_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
+
+    user_id_str = str(current_user["_id"])
+    if doc.get("is_locked") and doc.get("claimed_by") and str(doc["claimed_by"]) != user_id_str:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Lead already claimed & locked by {doc.get('claimed_by_name') or 'another executive'}.",
+        )
+
+    now = datetime.now(timezone.utc)
+    claimer_name = current_user.get("full_name", "")
+    await db.enquiries.update_one(
+        {"enquiry_id": doc["enquiry_id"]},
+        {
+            "$set": {
+                "claimed_by": user_id_str,
+                "claimed_by_name": claimer_name,
+                "claimed_at": now,
+                "responsible_employee_id": user_id_str,
+                "responsible_employee_name": claimer_name,
+                "is_locked": True,
+                "updated_at": now,
+                "updated_by": user_id_str,
+            }
+        },
+    )
+    updated = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]})
+
+    await log_activity(
+        db=db,
+        event_type="enquiry.claimed",
+        entity_type="enquiry",
+        entity_id=doc["enquiry_id"],
+        actor_id=user_id_str,
+        actor_name=claimer_name,
+        actor_role=current_user.get("role", ""),
+        details={"customer_name": doc.get("customer_name"), "locked_to": claimer_name},
+    )
+    return enquiry_doc_to_response(updated)
+
+
+@router.post("/{enquiry_id}/reassign", response_model=EnquiryResponse, summary="Admin/Super Admin reassigns or unlocks a lead")
+async def reassign_enquiry(
+    enquiry_id: str,
+    payload: dict = {},
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    doc = await get_enquiry_doc(db, enquiry_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
+
+    new_user_id = payload.get("executive_id") or payload.get("assigned_to")
+    now = datetime.now(timezone.utc)
+    prev_name = doc.get("claimed_by_name") or doc.get("responsible_employee_name") or "Unclaimed"
+
+    if not new_user_id:
+        # Unlock back to unclaimed open pool
+        await db.enquiries.update_one(
+            {"enquiry_id": doc["enquiry_id"]},
+            {
+                "$set": {
+                    "claimed_by": None,
+                    "claimed_by_name": None,
+                    "claimed_at": None,
+                    "responsible_employee_id": None,
+                    "responsible_employee_name": None,
+                    "is_locked": False,
+                    "reassigned_at": now,
+                    "reassigned_from_name": prev_name,
+                    "updated_at": now,
+                    "updated_by": str(current_user["_id"]),
+                }
+            },
+        )
+        new_name = "Unclaimed Open Pool"
+    else:
+        target = await db.users.find_one({"_id": ObjectId(new_user_id)}) if ObjectId.is_valid(str(new_user_id)) else None
+        if not target:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target executive not found.")
+        new_name = target.get("full_name", "")
+        await db.enquiries.update_one(
+            {"enquiry_id": doc["enquiry_id"]},
+            {
+                "$set": {
+                    "claimed_by": str(target["_id"]),
+                    "claimed_by_name": new_name,
+                    "claimed_at": now,
+                    "responsible_employee_id": str(target["_id"]),
+                    "responsible_employee_name": new_name,
+                    "is_locked": True,
+                    "reassigned_at": now,
+                    "reassigned_from_name": prev_name,
+                    "updated_at": now,
+                    "updated_by": str(current_user["_id"]),
+                }
+            },
+        )
+        await create_in_app_notification(
+            db=db,
+            user_id=str(target["_id"]),
+            title=f"Lead Reassigned: {doc.get('customer_name')}",
+            body=f"Reassigned to you by {current_user.get('full_name', 'Admin')}. Previous follow-ups are visible.",
+            notification_type="lead_reassigned",
+            entity_type="enquiry",
+            entity_id=doc["enquiry_id"],
+        )
+
+    updated = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]})
+    await log_activity(
+        db=db,
+        event_type="enquiry.reassigned",
+        entity_type="enquiry",
+        entity_id=doc["enquiry_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=current_user.get("full_name", ""),
+        actor_role=current_user.get("role", ""),
+        details={"from": prev_name, "to": new_name, "customer_name": doc.get("customer_name")},
+    )
+    return enquiry_doc_to_response(updated)
+
+
 @router.patch("/{enquiry_id}", response_model=EnquiryResponse)
 async def update_enquiry(
     enquiry_id: str,
@@ -251,6 +458,13 @@ async def update_enquiry(
     await db.enquiries.update_one({"enquiry_id": doc["enquiry_id"]}, {"$set": update_fields})
     updated = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]})
 
+    changed_summary = {}
+    for k, new_val in update_fields.items():
+        if k not in ("updated_at", "updated_by"):
+            old_val = doc.get(k)
+            if old_val != new_val:
+                changed_summary[k] = {"from": str(old_val) if old_val is not None else None, "to": str(new_val) if new_val is not None else None}
+
     await log_activity(
         db=db,
         event_type="enquiry.updated",
@@ -259,7 +473,7 @@ async def update_enquiry(
         actor_id=str(current_user["_id"]),
         actor_name=current_user.get("full_name", ""),
         actor_role=current_user.get("role", ""),
-        details={"updated_fields": list(update_fields.keys())},
+        details={"updated_fields": list(changed_summary.keys()) or list(update_fields.keys()), "changes": changed_summary},
     )
 
     return enquiry_doc_to_response(updated)
@@ -329,38 +543,52 @@ async def close_enquiry_deal(
     if enquiry.get("status") == "deal_closed":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enquiry is already closed.")
 
-    # 1. Look up property
+    # 1. Look up property (or allow OTHER for broker_outer)
     prop_id_clean = payload.property_id.strip().upper()
-    prop = await db.properties.find_one({"property_id": prop_id_clean})
-    if not prop:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Property '{prop_id_clean}' does not exist in inventory.",
-        )
+    is_other_prop = prop_id_clean == "OTHER"
+    prop = None
+    if not is_other_prop:
+        prop = await db.properties.find_one({"property_id": prop_id_clean})
+        if not prop:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Property '{prop_id_clean}' does not exist in inventory.",
+            )
 
     # 2. Determine target status based on enquiry transaction type
     trans_type = enquiry.get("transaction_type", "rent").lower()
     target_property_status = "rented" if trans_type == "rent" else "sold"
 
-    # 3. Update property status atomically
-    await db.properties.update_one(
-        {"property_id": prop["property_id"]},
-        {
-            "$set": {
-                "status": target_property_status,
-                "closed_deal_at": now,
-                "closed_enquiry_id": enquiry["enquiry_id"],
-                "updated_at": now,
-                "updated_by": str(current_user["_id"]),
-            }
-        },
-    )
+    # 3. Update property status atomically (if real inventory property)
+    if prop:
+        await db.properties.update_one(
+            {"property_id": prop["property_id"]},
+            {
+                "$set": {
+                    "status": target_property_status,
+                    "closed_deal_at": now,
+                    "closed_enquiry_id": enquiry["enquiry_id"],
+                    "updated_at": now,
+                    "updated_by": str(current_user["_id"]),
+                }
+            },
+        )
 
-    # 4. Generate sequential Deal ID and persist deal document
+    # 4. Generate sequential Deal ID and persist deal document (starts in 'closing' stage)
     deal_id = await generate_deal_id(db)
-    deal_amount = payload.deal_amount if payload.deal_amount is not None else float(prop.get("expected_amount", 0.0))
-    exec_id = payload.responsible_executive_id or enquiry.get("responsible_employee_id") or str(current_user["_id"])
-    exec_name = enquiry.get("responsible_employee_name") or current_user.get("full_name", "Staff Member")
+    deal_amount = payload.deal_amount if payload.deal_amount is not None else (float(prop.get("expected_amount", 0.0)) if prop else 0.0)
+    exec_id = payload.responsible_executive_id or enquiry.get("claimed_by") or enquiry.get("responsible_employee_id") or str(current_user["_id"])
+    exec_name = enquiry.get("claimed_by_name") or enquiry.get("responsible_employee_name") or current_user.get("full_name", "Staff Member")
+
+    token_chk = payload.token_checklist.model_dump() if payload.token_checklist else {"token_received": False, "token_receipt_shared": False}
+    doc_chk = {
+        "aadhaar_first_party": False,
+        "aadhaar_second_party": False,
+        "pan_or_id": False,
+        "rent_agreement_signed": False,
+        "police_verification": False,
+        "society_noc_move_in": False,
+    }
 
     deal_doc = {
         "deal_id": deal_id,
@@ -368,30 +596,46 @@ async def close_enquiry_deal(
         "customer_id": enquiry["customer_id"],
         "customer_name": enquiry.get("customer_name", "Customer"),
         "customer_phone": enquiry.get("customer_phone", ""),
-        "property_id": prop["property_id"],
-        "property_society": prop.get("society_name", ""),
-        "property_location": prop.get("location", ""),
-        "property_bhk": prop.get("bhk", ""),
+        "property_id": prop["property_id"] if prop else "OTHER",
+        "property_society": prop.get("society_name", "") if prop else (payload.external_property_info or "External / Broker Property"),
+        "property_location": prop.get("location", "") if prop else "",
+        "property_bhk": (prop.get("bhk") or prop.get("property_type", "")) if prop else enquiry.get("bhk", ""),
         "transaction_type": trans_type,
+        "conversion_type": payload.conversion_type,
+        "external_property_info": payload.external_property_info,
+        "deal_stage": "closing",
         "deal_amount": deal_amount,
         "deal_date": payload.deal_date or now,
+        "token_amount": payload.token_amount,
+        "token_date": payload.token_date,
+        "final_payment_amount": payload.final_payment_amount,
+        "final_payment_date": payload.final_payment_date,
+        "token_checklist": token_chk,
+        "doc_checklist": doc_chk,
+        "first_party_name": payload.first_party_name or (prop.get("owner_name") if prop else None),
+        "first_party_phone": payload.first_party_phone or (prop.get("owner_phone") if prop else None),
+        "second_party_name": payload.second_party_name or enquiry.get("customer_name"),
+        "second_party_phone": payload.second_party_phone or enquiry.get("customer_phone"),
+        "tenure_months": payload.tenure_months,
+        "lock_in_months": payload.lock_in_months,
         "responsible_executive_id": str(exec_id),
         "responsible_executive_name": exec_name,
-        "final_remarks": payload.final_remarks or "Deal closed successfully.",
+        "final_remarks": payload.final_remarks or "Moved to Closing Deals.",
         "created_at": now,
+        "updated_at": now,
     }
     deal_res = await db.deals.insert_one(deal_doc)
     deal_doc["_id"] = deal_res.inserted_id
 
-    # 5. Update enquiry to deal_closed
+    # 5. Update enquiry to closing (requirement fulfilled, documentation in progress)
     await db.enquiries.update_one(
         {"enquiry_id": enquiry["enquiry_id"]},
         {
             "$set": {
-                "status": "deal_closed",
+                "status": "closing",
                 "closed_at": now,
                 "deal_id": deal_id,
-                "closed_property_id": prop["property_id"],
+                "closed_property_id": deal_doc["property_id"],
                 "final_remarks": payload.final_remarks,
                 "updated_at": now,
                 "updated_by": str(current_user["_id"]),
@@ -399,7 +643,7 @@ async def close_enquiry_deal(
         },
     )
 
-    # 6. If visit_id provided, mark linked visit as completed with outcome
+    # 6. If visit_id or meeting_id provided, mark them completed
     if payload.visit_id:
         v_clean = payload.visit_id.strip().upper()
         await db.visits.update_one(
@@ -407,8 +651,21 @@ async def close_enquiry_deal(
             {
                 "$set": {
                     "status": "completed",
-                    "outcome": f"Deal Closed ({deal_id} • {prop['property_id']})",
-                    "remarks": payload.final_remarks or "Visit culminated in closed deal.",
+                    "outcome": f"Deal Closing ({deal_id} • {deal_doc['property_id']})",
+                    "remarks": payload.final_remarks or "Visit moved to closing deal.",
+                    "completed_at": now,
+                    "updated_at": now,
+                }
+            },
+        )
+    if payload.meeting_id:
+        await db.meetings.update_one(
+            {"id": payload.meeting_id},
+            {
+                "$set": {
+                    "status": "deal_closed",
+                    "completed_by_id": str(current_user["_id"]),
+                    "completed_by_name": current_user.get("full_name", ""),
                     "completed_at": now,
                     "updated_at": now,
                 }
@@ -419,17 +676,17 @@ async def close_enquiry_deal(
     await broadcast_notification(
         db=db,
         target_roles=["super_admin", "admin"],
-        title="Deal Closed! 🏆",
-        body=f"{enquiry.get('customer_name')} closed deal on {prop['property_id']} ({target_property_status.capitalize()}) by {exec_name}.",
-        notification_type="deal_closed",
+        title="Deal Moved to Closing",
+        body=f"{enquiry.get('customer_name')} started closing on {deal_doc['property_id']} ({target_property_status.capitalize()}) by {exec_name}.",
+        notification_type="deal_closing",
         entity_type="deal",
         entity_id=deal_id,
     )
 
-    # 8. Log audit trail
+    # 8. Log audit trail across deal, enquiry, and property
     await log_activity(
         db=db,
-        event_type="deal.closed",
+        event_type="deal.closing_started",
         entity_type="deal",
         entity_id=deal_id,
         actor_id=str(current_user["_id"]),
@@ -438,32 +695,37 @@ async def close_enquiry_deal(
         details={
             "deal_id": deal_id,
             "enquiry_id": enquiry["enquiry_id"],
-            "property_id": prop["property_id"],
+            "property_id": deal_doc["property_id"],
             "property_status": target_property_status,
+            "conversion_type": payload.conversion_type,
             "deal_amount": deal_amount,
             "customer_id": enquiry["customer_id"],
         },
     )
-
-    return DealResponse(
-        id=str(deal_doc["_id"]),
-        deal_id=deal_doc["deal_id"],
-        enquiry_id=deal_doc["enquiry_id"],
-        customer_id=deal_doc["customer_id"],
-        customer_name=deal_doc["customer_name"],
-        customer_phone=deal_doc.get("customer_phone"),
-        property_id=deal_doc["property_id"],
-        property_society=deal_doc.get("property_society"),
-        property_location=deal_doc.get("property_location"),
-        property_bhk=deal_doc.get("property_bhk"),
-        transaction_type=deal_doc["transaction_type"],
-        deal_amount=deal_doc["deal_amount"],
-        deal_date=deal_doc["deal_date"],
-        responsible_executive_id=deal_doc["responsible_executive_id"],
-        responsible_executive_name=deal_doc["responsible_executive_name"],
-        final_remarks=deal_doc.get("final_remarks"),
-        created_at=deal_doc["created_at"],
+    await log_activity(
+        db=db,
+        event_type="deal.closing_started",
+        entity_type="enquiry",
+        entity_id=enquiry["enquiry_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=current_user.get("full_name", ""),
+        actor_role=current_user.get("role", ""),
+        details={"deal_id": deal_id, "property_id": deal_doc["property_id"], "message": f"Deal {deal_id} moved to Closing Deals"},
     )
+    if prop:
+        await log_activity(
+            db=db,
+            event_type="deal.closing_started",
+            entity_type="property",
+            entity_id=prop["property_id"],
+            actor_id=str(current_user["_id"]),
+            actor_name=current_user.get("full_name", ""),
+            actor_role=current_user.get("role", ""),
+            details={"deal_id": deal_id, "enquiry_id": enquiry["enquiry_id"], "message": f"Property marked {target_property_status} via Deal {deal_id}"},
+        )
+
+    from backend.app.api.v1.endpoints.deals import serialize_deal
+    return serialize_deal(deal_doc)
 
 
 @router.post("/{enquiry_id}/abort", response_model=EnquiryResponse)
@@ -593,6 +855,10 @@ async def get_enquiry_timeline(
                 user_name_map[u["email"]] = uname
     fallback_user_name = next((u.get("full_name") or u.get("name") for u in users_list if u.get("full_name") or u.get("name")), current_user.get("full_name", "Admin"))
 
+    role = (current_user.get("role") or "executive").lower()
+    user_id_str = str(current_user["_id"])
+    is_reassigned = bool(doc.get("reassigned_at"))
+
     events = []
 
     # 1. Activity events
@@ -601,12 +867,20 @@ async def get_enquiry_timeline(
         "entity_id": doc["enquiry_id"],
     }).sort("created_at", -1).limit(50)
     for act in await activity_cursor.to_list(length=50):
+        act_user_id = str(act.get("user_id") or act.get("actor_id") or "")
+        # Privacy rule: Executives see only own activity notes unless Admin reassigned this lead
+        if role == "executive" and not is_reassigned and act.get("event_type") in ("enquiry.updated", "followup.created") and act_user_id and act_user_id != user_id_str:
+            continue
+
         details = act.get("details", {})
+        changed_fields = details.get("updated_fields")
         desc = details.get("reason") or details.get("notes") or (
-            f"Changed from {details.get('old_status')} to {details.get('new_status')}" if "new_status" in details else ""
+            f"Changed from {details.get('old_status')} to {details.get('new_status')}" if "new_status" in details
+            else f"Updated: {', '.join(changed_fields)}" if changed_fields
+            else f"Reassigned from {details.get('from')} to {details.get('to')}" if "from" in details and "to" in details
+            else ""
         )
         ts = ensure_utc(act.get("created_at"))
-        act_user_id = str(act.get("user_id") or act.get("actor_id") or "")
         act_actor = (
             user_name_map.get(act_user_id)
             or act.get("actor_name")
@@ -663,11 +937,15 @@ async def get_enquiry_timeline(
     # 3. Followups linked to this enquiry
     followups_cursor = db.followups.find({"enquiry_id": doc["enquiry_id"]}).sort("created_at", -1).limit(20)
     for f in await followups_cursor.to_list(length=20):
+        resp_id = str(f.get("responsible_user_id") or f.get("created_by") or "")
+        # Privacy rule: Executive only sees own follow-ups unless Admin reassigned this lead
+        if role == "executive" and not is_reassigned and resp_id and resp_id != user_id_str:
+            continue
+
         f_desc = f.get("notes", "Follow-up logged")
         if f.get("remarks"):
             f_desc += f" | Response: {f.get('remarks')}"
         f_ts = ensure_utc(f.get("created_at") or f.get("scheduled_at"))
-        resp_id = str(f.get("responsible_user_id") or f.get("created_by") or "")
         f_actor = (
             user_name_map.get(resp_id)
             or f.get("responsible_name")
@@ -686,6 +964,28 @@ async def get_enquiry_timeline(
             "timestamp": f_ts.isoformat() if f_ts else None,
         })
 
+    # 4. Meetings linked to this enquiry
+    meetings_cursor = db.meetings.find({"enquiry_id": doc["enquiry_id"]}).sort("created_at", -1).limit(20)
+    for m in await meetings_cursor.to_list(length=20):
+        m_ts = ensure_utc(m.get("created_at") or m.get("scheduled_at"))
+        m_desc = f"Status: {m.get('status', 'scheduled').replace('_', ' ').title()}"
+        if m.get("property_id"):
+            m_desc += f" | Property #{m['property_id']}"
+        if m.get("failure_reason"):
+            m_desc += f" | Failure Reason: {m['failure_reason']}"
+        if m.get("notes"):
+            m_desc += f" | Notes: {m['notes']}"
+        events.append({
+            "id": str(m["_id"]),
+            "type": "meeting",
+            "event_type": f"meeting.{m.get('status', 'scheduled')}",
+            "actor_name": m.get("scheduled_by_name") or current_user.get("full_name") or fallback_user_name,
+            "actor_role": "executive",
+            "title": f"Meeting #{m.get('meeting_id')} • {m.get('status', 'scheduled').replace('_', ' ').title()}",
+            "description": m_desc,
+            "timestamp": m_ts.isoformat() if m_ts else None,
+        })
+
     # Sort all events chronologically descending (newest first)
     events.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
     return {"enquiry_id": doc["enquiry_id"], "events": events}
@@ -694,9 +994,9 @@ async def get_enquiry_timeline(
 @router.delete("/{enquiry_id}", status_code=status.HTTP_200_OK)
 async def delete_enquiry(
     enquiry_id: str,
-    current_user: dict = Depends(require_roles(["super_admin"])),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
-    """Super Admin only permanent deletion of an enquiry."""
+    """Super Admin and Admin permanent deletion of an enquiry."""
     db = get_database()
     doc = await get_enquiry_doc(db, enquiry_id)
     if not doc:

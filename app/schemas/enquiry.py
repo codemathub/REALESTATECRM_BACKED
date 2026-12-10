@@ -8,7 +8,10 @@ EnquiryStatus = Literal[
     "contacted",
     "follow_up",
     "visit_scheduled",
+    "meeting_scheduled",
     "negotiation",
+    "closing",
+    "fulfilled",
     "on_hold",
     "not_connected",
     "not_interested",
@@ -27,6 +30,8 @@ class EnquiryBase(BaseModel):
     budget_max: float = Field(..., ge=0)
     maintenance_preference: Optional[str] = "included"
     tenant_type: Optional[str] = "Family"
+    furnishing: Optional[str] = None
+    move_in_date: Optional[str] = None
     priority: Literal["hot", "warm", "cold"] = "warm"
     lead_source: Optional[str] = None
     status: EnquiryStatus = "new"
@@ -47,6 +52,8 @@ class EnquiryUpdate(BaseModel):
     budget_max: Optional[float] = Field(None, ge=0)
     maintenance_preference: Optional[str] = None
     tenant_type: Optional[str] = None
+    furnishing: Optional[str] = None
+    move_in_date: Optional[str] = None
     priority: Optional[Literal["hot", "warm", "cold"]] = None
     status: Optional[EnquiryStatus] = None
     abort_reason: Optional[str] = None
@@ -69,6 +76,12 @@ class EnquiryResponse(EnquiryBase):
     customer_type: str
     abort_reason: Optional[str] = None
     responsible_employee_name: Optional[str] = None
+    claimed_by: Optional[str] = None
+    claimed_by_name: Optional[str] = None
+    claimed_at: Optional[datetime] = None
+    is_locked: bool = False
+    reassigned_at: Optional[datetime] = None
+    reassigned_from_name: Optional[str] = None
     last_followup_at: Optional[datetime] = None
     next_followup_at: Optional[datetime] = None
     created_by: str
