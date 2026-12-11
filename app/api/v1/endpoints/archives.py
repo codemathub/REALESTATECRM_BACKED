@@ -23,7 +23,7 @@ router = APIRouter()
 
 
 @router.get("/stats", response_model=ArchiveStatsResponse)
-async def get_archive_stats(current_user: dict = Depends(get_current_user)):
+async def get_archive_stats(current_user: dict = Depends(require_roles(["super_admin", "admin"]))):
     """PRD Section 5.15 & 5.16: Returns aggregated counts of archived and historical records."""
     db = get_database()
 
@@ -54,7 +54,7 @@ async def list_archived_properties(
     transaction_type: Optional[str] = None,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     """PRD Section 5.16: Query archived, rented, and sold properties."""
     db = get_database()
@@ -99,7 +99,7 @@ async def list_archived_enquiries(
     transaction_type: Optional[str] = None,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     """PRD Section 5.16: Query deal-closed and aborted enquiries."""
     db = get_database()
@@ -143,7 +143,7 @@ async def list_closed_deals(
     transaction_type: Optional[str] = None,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     """PRD Section 5.15: Query closed deals history."""
     db = get_database()

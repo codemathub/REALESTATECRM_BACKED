@@ -124,7 +124,7 @@ def test_rbac_role_guards():
     client = TestClient(app)
 
     try:
-        # Field executive cannot access reports or meetings
+        # Field executive cannot access reports, meetings, customers, or archives
         app.dependency_overrides[get_current_user] = lambda: {
             "_id": "u_field",
             "role": "field_executive",
@@ -132,11 +132,13 @@ def test_rbac_role_guards():
             "account_status": "active",
         }
         assert client.get("/api/v1/reports/revenue").status_code == 403
+        assert client.get("/api/v1/customers").status_code == 403
+        assert client.get("/api/v1/archives/stats").status_code == 403
         res_mtg = client.get("/api/v1/meetings")
         assert res_mtg.status_code == 200
         assert res_mtg.json()["items"] == []
 
-        # Executive cannot access reports or create property
+        # Executive cannot access reports, archives, or create property/customer
         app.dependency_overrides[get_current_user] = lambda: {
             "_id": "u_exec",
             "role": "executive",
@@ -144,7 +146,9 @@ def test_rbac_role_guards():
             "account_status": "active",
         }
         assert client.get("/api/v1/reports/revenue").status_code == 403
+        assert client.get("/api/v1/archives/stats").status_code == 403
         assert client.post("/api/v1/properties", json={}).status_code in (403, 422)
+        assert client.post("/api/v1/customers", json={}).status_code in (403, 422)
 
         # Admin cannot reset user passwords (Super Admin only)
         app.dependency_overrides[get_current_user] = lambda: {

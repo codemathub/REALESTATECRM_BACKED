@@ -134,7 +134,7 @@ async def list_customers(
     priority: Optional[str] = None,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     """PRD REQ-CUS-01: List and search customers across company directory."""
     db = get_database()
@@ -182,7 +182,7 @@ async def list_customers(
 @router.post("", response_model=CustomerResponse, status_code=status.HTTP_201_CREATED)
 async def create_customer(
     customer_in: CustomerCreate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     """
     PRD REQ-CUS-02 & Section 5.8: Create customer profile with normalized phones.
@@ -239,7 +239,7 @@ async def create_customer(
 @router.get("/{customer_id}", response_model=dict)
 async def get_customer(
     customer_id: str,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     """Retrieve customer details along with all their linked enquiries."""
     db = get_database()
@@ -285,7 +285,7 @@ def serialize_mongo_data(item):
 @router.get("/{customer_id}/360", summary="Customer 360-Degree Panoramic Dossier")
 async def get_customer_360(
     customer_id: str,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     """
     360-Degree Customer Dossier:
@@ -427,7 +427,7 @@ async def get_customer_360(
 async def update_customer(
     customer_id: str,
     customer_update: CustomerUpdate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     """Update customer details."""
     db = get_database()
@@ -477,7 +477,7 @@ class CustomerNoteCreate(BaseModel):
 async def add_customer_followup(
     customer_id: str,
     payload: CustomerNoteCreate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     """Log an executive follow-up note directly for a customer."""
     db = get_database()
