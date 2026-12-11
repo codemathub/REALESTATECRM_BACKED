@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 from backend.app.services.property_service import validate_real_mobile
 
@@ -10,8 +10,9 @@ class CustomerBase(BaseModel):
     alternate_phone: Optional[str] = None
     whatsapp_phone: Optional[str] = None
     customer_type: Literal["tenant", "buyer", "agent", "owner"] = "tenant"
-    lead_source: Optional[str] = "Walk-in"
-    priority: Literal["hot", "warm", "cold"] = "warm"
+    lead_source: Optional[str] = "Phone Call"
+    lead_source_other: Optional[Dict[str, Optional[str]]] = None
+    priority: Literal["immediate", "urgent", "flexible", "hot", "warm", "cold"] = "urgent"
     notes: Optional[str] = None
     shared_phone_reason: Optional[str] = None
 
@@ -47,7 +48,8 @@ class CustomerUpdate(BaseModel):
     whatsapp_phone: Optional[str] = None
     customer_type: Optional[Literal["tenant", "buyer", "agent", "owner"]] = None
     lead_source: Optional[str] = None
-    priority: Optional[Literal["hot", "warm", "cold"]] = None
+    lead_source_other: Optional[Dict[str, Optional[str]]] = None
+    priority: Optional[Literal["immediate", "urgent", "flexible", "hot", "warm", "cold"]] = None
     notes: Optional[str] = None
 
     @field_validator("primary_phone")
