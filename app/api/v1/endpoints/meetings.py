@@ -48,6 +48,16 @@ def _serialize_meeting(doc: Dict[str, Any]) -> MeetingResponse:
     )
 
 
+async def _get_meeting_doc(db, meeting_id: str) -> Optional[Dict[str, Any]]:
+    clean_id = (meeting_id or "").strip()
+    doc = await db.meetings.find_one({"id": clean_id})
+    if not doc and clean_id.upper() != clean_id:
+        doc = await db.meetings.find_one({"id": clean_id.upper()})
+    if not doc:
+        doc = await db.meetings.find_one({"meeting_id": clean_id.upper()})
+    return doc
+
+
 @router.get("", response_model=MeetingListResponse)
 async def list_meetings(
     enquiry_id: Optional[str] = Query(None),
@@ -55,10 +65,10 @@ async def list_meetings(
     status_filter: Optional[str] = Query(None, alias="status"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    db = get_database()
     role = current_user.get("role")
     if role == "field_executive":
         return MeetingListResponse(items=[], total=0)
+    db = get_database()
 
     query: Dict[str, Any] = {}
     if enquiry_id:
@@ -84,8 +94,10 @@ async def schedule_meeting(
     if not enquiry:
         raise HTTPException(status_code=404, detail=f"Enquiry '{payload.enquiry_id}' not found")
 
-    prop = await get_property_doc(db, payload.property_id.strip().upper())
-    if not prop:
+    raw_prop_id = (payload.property_id or "").strip().upper()
+    is_outside_prop = raw_prop_id in ("OTHER", "OUTSIDE", "EXTERNAL")
+    prop = None if is_outside_prop else await get_property_doc(db, raw_prop_id)
+    if not is_outside_prop and not prop:
         raise HTTPException(status_code=404, detail=f"Property '{payload.property_id}' not found")
 
     actor_id = str(current_user["_id"])
@@ -98,7 +110,7 @@ async def schedule_meeting(
             raise HTTPException(status_code=403, detail="This enquiry is locked to another executive")
 
     enq_id = enquiry["enquiry_id"]
-    prop_id = prop["property_id"]
+    prop_id = "OTHER" if is_outside_prop else prop["property_id"]
 
     # Duplicate Meeting Guard: cannot schedule >1 active meeting for the same property and same customer/enquiry
     active_statuses = ["scheduled", "rescheduled"]
@@ -123,7 +135,11 @@ async def schedule_meeting(
 
     now = datetime.now(timezone.utc)
     meeting_id = await generate_meeting_id(db)
-    prop_label = prop.get("display_prop_id") or f"{prop.get('society_name', '')} {prop.get('unit_number', '')}".strip() or prop_id
+    prop_label = (
+        payload.location or "Outside / Broker Property"
+        if is_outside_prop
+        else (prop.get("display_prop_id") or f"{prop.get('society_name', '')} {prop.get('unit_number', '')}".strip() or prop_id)
+    )
 
     doc = {
         "id": meeting_id,
@@ -135,7 +151,7 @@ async def schedule_meeting(
         "property_label": prop_label,
         "visit_id": payload.visit_id,
         "scheduled_at": ensure_utc(payload.scheduled_at),
-        "location": payload.location or prop.get("society_name"),
+        "location": payload.location or (None if is_outside_prop else prop.get("society_name")),
         "notes": payload.notes,
         "status": "scheduled",
         "outcome_reason": None,
@@ -188,9 +204,10 @@ async def reschedule_meeting(
     current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     db = get_database()
-    meeting = await db.meetings.find_one({"id": meeting_id})
+    meeting = await _get_meeting_doc(db, meeting_id)
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
+    canonical_id = meeting["id"]
     if meeting.get("status") in ("deal_closed", "meeting_fail", "cancelled"):
         raise HTTPException(status_code=400, detail="Cannot reschedule a completed or cancelled meeting")
 
@@ -207,7 +224,7 @@ async def reschedule_meeting(
     now = datetime.now(timezone.utc)
     new_count = int(meeting.get("rescheduled_count", 0)) + 1
     await db.meetings.update_one(
-        {"id": meeting_id},
+        {"id": canonical_id},
         {
             "$set": {
                 "scheduled_at": ensure_utc(payload.scheduled_at),
@@ -218,9 +235,9 @@ async def reschedule_meeting(
             }
         },
     )
-    updated = await db.meetings.find_one({"id": meeting_id})
+    updated = await db.meetings.find_one({"id": canonical_id})
 
-    msg = f"Meeting {meeting_id} rescheduled: {payload.reason.strip()}"
+    msg = f"Meeting {canonical_id} rescheduled: {payload.reason.strip()}"
     await log_activity(
         db=db,
         event_type="meeting.rescheduled",
@@ -251,9 +268,10 @@ async def complete_meeting(
     current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     db = get_database()
-    meeting = await db.meetings.find_one({"id": meeting_id})
+    meeting = await _get_meeting_doc(db, meeting_id)
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
+    canonical_id = meeting["id"]
     if meeting.get("status") in ("deal_closed", "meeting_fail", "cancelled"):
         raise HTTPException(status_code=400, detail="Meeting is already completed")
 
@@ -272,7 +290,7 @@ async def complete_meeting(
 
     now = datetime.now(timezone.utc)
     await db.meetings.update_one(
-        {"id": meeting_id},
+        {"id": canonical_id},
         {
             "$set": {
                 "status": payload.outcome,
@@ -285,13 +303,13 @@ async def complete_meeting(
             }
         },
     )
-    updated = await db.meetings.find_one({"id": meeting_id})
+    updated = await db.meetings.find_one({"id": canonical_id})
 
     event_type = "meeting.deal_closed" if payload.outcome == "deal_closed" else "meeting.failed"
     msg = (
-        f"Meeting {meeting_id} completed: Deal Close selected"
+        f"Meeting {canonical_id} completed: Deal Close selected"
         if payload.outcome == "deal_closed"
-        else f"Meeting {meeting_id} marked Failed: {payload.reason}"
+        else f"Meeting {canonical_id} marked Failed: {payload.reason}"
     )
     await log_activity(
         db=db,
@@ -322,15 +340,16 @@ async def delete_meeting(
     current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin"])),
 ):
     db = get_database()
-    meeting = await db.meetings.find_one({"id": meeting_id})
+    meeting = await _get_meeting_doc(db, meeting_id)
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
+    canonical_id = meeting["id"]
 
-    await db.meetings.delete_one({"id": meeting_id})
+    await db.meetings.delete_one({"id": canonical_id})
     actor_id = str(current_user["_id"])
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "admin")
-    msg = f"Meeting {meeting_id} deleted by {actor_name}"
+    msg = f"Meeting {canonical_id} deleted by {actor_name}"
     await log_activity(
         db=db,
         event_type="meeting.deleted",
