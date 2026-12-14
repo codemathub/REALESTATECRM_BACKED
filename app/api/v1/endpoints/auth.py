@@ -68,6 +68,12 @@ async def login(req: LoginRequest, request: Request):
             detail="Invalid email or password",
         )
 
+    if (req.platform or "").strip().lower() == "web" and user.get("role") != "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Super Admin can sign in on the Web portal. Please use the Mobile App.",
+        )
+
     # Create tracked device session (PRD Section 3.5)
     refresh_token = create_refresh_token()
     refresh_token_hash = hash_token(refresh_token)
@@ -488,8 +494,8 @@ async def get_password_reset_queue(
     role: Optional[str] = None,
     current_user: dict = Depends(get_current_user),
 ):
-    if current_user.get("role") not in ["super_admin", "admin"]:
-        raise HTTPException(status_code=403, detail="Forbidden. Super Admin or Admin access required.")
+    if current_user.get("role") != "super_admin":
+        raise HTTPException(status_code=403, detail="Forbidden. Super Admin access required.")
 
     db = get_database()
     query = {}
@@ -559,7 +565,7 @@ async def authorize_password_reset(
     request: Request,
     current_user: dict = Depends(get_current_user),
 ):
-    if current_user.get("role") not in ["super_admin", "admin"]:
+    if current_user.get("role") != "super_admin":
         raise HTTPException(status_code=403, detail="Forbidden. Super Admin access required.")
 
     db = get_database()
@@ -638,7 +644,7 @@ async def reject_password_reset(
     request: Request,
     current_user: dict = Depends(get_current_user),
 ):
-    if current_user.get("role") not in ["super_admin", "admin"]:
+    if current_user.get("role") != "super_admin":
         raise HTTPException(status_code=403, detail="Forbidden. Super Admin access required.")
 
     db = get_database()
