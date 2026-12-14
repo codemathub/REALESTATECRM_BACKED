@@ -326,6 +326,12 @@ def test_e2e_guardrails_and_isolation():
         assert client.post("/api/v1/deals/DEAL0001/finalize").status_code == 400
         fake_db.deals.docs[0]["doc_checklist"] = {k: True for k in fake_db.deals.docs[0]["doc_checklist"]}
         assert client.post("/api/v1/deals/DEAL0001/finalize").status_code == 200
+        assert fake_db.properties.docs[0]["status"] == "rented"
+        assert fake_db.enquiries.docs[0]["status"] == "deal_closed"
+        r_dtl = client.get("/api/v1/deals/DEAL0001/timeline")
+        assert r_dtl.status_code == 200 and len(r_dtl.json()["items"]) >= 1 and r_dtl.json()["items"][0]["actor_name"]
+        r_mtl = client.get(f"/api/v1/meetings/{mtg_id}/timeline")
+        assert r_mtl.status_code == 200 and len(r_mtl.json()["items"]) >= 1 and r_mtl.json()["items"][0]["actor_name"]
 
         # 12. Void deal is Admin-only (Exec gets 403) and reopens ONLY Inventory (NOT Enquiry)
         assert client.post("/api/v1/deals/DEAL0001/void-tenure", json={"void_type": "before_lock_in", "reason": "Tenant backed out", "relog_enquiry": True}).status_code == 403

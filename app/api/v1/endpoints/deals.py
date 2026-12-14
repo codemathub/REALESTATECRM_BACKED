@@ -220,21 +220,55 @@ async def finalize_deal(
         )
 
     now = datetime.now(timezone.utc)
-    updated = await db.deals.find_one_and_update(
-        {"deal_id": deal["deal_id"], "deal_stage": "closing"},
-        {"$set": {"deal_stage": "closed", "finalized_at": now, "updated_at": now}},
-        return_document=True,
-    )
-    if not updated:
-        raise HTTPException(status_code=409, detail="Deal already finalized or stage changed concurrently")
-    await db.enquiries.update_one(
-        {"enquiry_id": deal["enquiry_id"]},
-        {"$set": {"status": "deal_closed", "closed_at": now, "updated_at": now}},
-    )
-
     actor_id = str(current_user["_id"])
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
+    prop_target_status = "rented" if deal.get("transaction_type", "rent") == "rent" else "sold"
+
+    async def _apply_finalize(session=None):
+        kw = {"session": session} if session is not None else {}
+        upd = await db.deals.find_one_and_update(
+            {"deal_id": deal["deal_id"], "deal_stage": "closing"},
+            {"$set": {"deal_stage": "closed", "finalized_at": now, "updated_at": now}},
+            return_document=True,
+            **kw,
+        )
+        if not upd:
+            raise HTTPException(status_code=409, detail="Deal already finalized or stage changed concurrently")
+        await db.enquiries.update_one(
+            {"enquiry_id": deal["enquiry_id"]},
+            {"$set": {"status": "deal_closed", "closed_at": now, "updated_at": now}},
+            **kw,
+        )
+        if deal.get("property_id") and deal["property_id"] != "OTHER":
+            await db.properties.update_one(
+                {"property_id": deal["property_id"]},
+                {
+                    "$set": {
+                        "status": prop_target_status,
+                        "closed_deal_at": now,
+                        "closed_enquiry_id": deal["enquiry_id"],
+                        "updated_at": now,
+                        "updated_by": actor_id,
+                    }
+                },
+                **kw,
+            )
+        return upd
+
+    client = getattr(db, "client", None)
+    if client is not None and hasattr(client, "start_session"):
+        try:
+            async with await client.start_session() as s:
+                async with s.start_transaction():
+                    updated = await _apply_finalize(session=s)
+        except HTTPException:
+            raise
+        except Exception:
+            # Fallback for standalone MongoDB without replica set
+            updated = await _apply_finalize(session=None)
+    else:
+        updated = await _apply_finalize(session=None)
 
     await log_activity(
         db=db,
@@ -478,3 +512,41 @@ async def delete_deal(
         details={"deal_id": deal["deal_id"], "enquiry_id": deal.get("enquiry_id"), "property_id": deal.get("property_id")},
     )
     return {"message": f"Deal {deal['deal_id']} deleted", "id": deal["deal_id"]}
+
+
+@router.get("/{deal_id}/timeline", summary="Individual deal timeline with actor names and notes")
+async def get_deal_timeline(
+    deal_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    role = current_user.get("role", "executive")
+    if role == "field_executive":
+        raise HTTPException(status_code=403, detail="Field Executives cannot view deal timelines")
+    db = get_database()
+    canonical_id = deal_id.strip().upper()
+    deal = await db.deals.find_one({"deal_id": canonical_id})
+    if not deal:
+        raise HTTPException(status_code=404, detail="Deal not found")
+    if role == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can view this deal timeline")
+
+    logs = await db.activity_events.find({
+        "$or": [
+            {"entity_type": "deal", "entity_id": canonical_id},
+            {"details.deal_id": canonical_id},
+        ]
+    }).sort("created_at", -1).to_list(length=200)
+    return {
+        "deal_id": canonical_id,
+        "items": [
+            {
+                "event_type": l.get("event_type"),
+                "actor_name": l.get("actor_name") or "Staff",
+                "actor_role": l.get("actor_role") or "",
+                "message": (l.get("details") or {}).get("message") or (l.get("details") or {}).get("reason") or l.get("event_type"),
+                "details": l.get("details") or {},
+                "created_at": ensure_utc(l.get("created_at")),
+            }
+            for l in logs
+        ],
+    }

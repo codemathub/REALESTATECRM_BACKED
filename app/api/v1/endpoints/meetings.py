@@ -214,6 +214,16 @@ async def schedule_meeting(
     await log_activity(
         db=db,
         event_type="meeting.scheduled",
+        entity_type="meeting",
+        entity_id=meeting_id,
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": meeting_id, "enquiry_id": enq_id, "property_id": prop_id, "scheduled_at": doc["scheduled_at"].isoformat(), "message": msg},
+    )
+    await log_activity(
+        db=db,
+        event_type="meeting.scheduled",
         entity_type="enquiry",
         entity_id=enq_id,
         actor_id=actor_id,
@@ -290,6 +300,16 @@ async def reschedule_meeting(
         )
 
     msg = f"Meeting {canonical_id} rescheduled: {payload.reason.strip()}"
+    await log_activity(
+        db=db,
+        event_type="meeting.rescheduled",
+        entity_type="meeting",
+        entity_id=canonical_id,
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": canonical_id, "enquiry_id": meeting["enquiry_id"], "reason": payload.reason.strip(), "message": msg},
+    )
     await log_activity(
         db=db,
         event_type="meeting.rescheduled",
@@ -399,6 +419,16 @@ async def complete_meeting(
     await log_activity(
         db=db,
         event_type=event_type,
+        entity_type="meeting",
+        entity_id=canonical_id,
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": canonical_id, "enquiry_id": meeting["enquiry_id"], "outcome": payload.outcome, "reason": payload.reason, "notes": payload.notes, "token_amount": payload.token_amount, "message": msg},
+    )
+    await log_activity(
+        db=db,
+        event_type=event_type,
         entity_type="enquiry",
         entity_id=meeting["enquiry_id"],
         actor_id=actor_id,
@@ -429,7 +459,7 @@ async def get_meeting_timeline(
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
     canonical_id = meeting["id"]
-    logs = await db.activity_logs.find({
+    logs = await db.activity_events.find({
         "$or": [
             {"entity_type": "meeting", "entity_id": canonical_id},
             {"details.meeting_id": canonical_id},
