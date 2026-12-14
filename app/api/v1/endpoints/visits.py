@@ -553,6 +553,12 @@ async def complete_visit(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
+    if actor_role == "executive":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Executives cannot complete or close visits; only Admin or Field Executive can complete visits. You may reschedule.",
+        )
+
     # Addendum Rule 3: Mandatory visit notes when Field Executive marks Visit Completed
     if actor_role == "field_executive" and not (payload.remarks and len(payload.remarks.strip()) >= 3):
         raise HTTPException(
@@ -791,6 +797,12 @@ async def cancel_visit(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
+    if actor_role == "executive":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Executives cannot complete or close visits; only Admin or Field Executive can complete visits. You may reschedule.",
+        )
+
     # Addendum Rule 3: Mandatory visit notes when Field Executive marks Visit Completed
     if actor_role == "field_executive" and not (payload.remarks and len(payload.remarks.strip()) >= 3):
         raise HTTPException(
@@ -850,6 +862,12 @@ async def reassign_visit(
 
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
+
+    if actor_role == "executive":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Executives cannot complete or close visits; only Admin or Field Executive can complete visits. You may reschedule.",
+        )
 
     # Verify target executive exists
     target_user = await db.users.find_one({
