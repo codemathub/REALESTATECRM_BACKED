@@ -36,7 +36,7 @@ async def get_visit_doc(db, visit_id: str):
     return await db.visits.find_one(query)
 
 
-async def visit_doc_to_response(db, doc: dict) -> VisitResponse:
+async def visit_doc_to_response(db, doc: dict, strip_financials: bool = False) -> VisitResponse:
     assigned_name = None
     if doc.get("assigned_to"):
         assigned_user = await db.users.find_one({
@@ -73,7 +73,7 @@ async def visit_doc_to_response(db, doc: dict) -> VisitResponse:
         property_society=doc.get("property_society", ""),
         property_bhk=doc.get("property_bhk"),
         property_location=doc.get("property_location", ""),
-        property_amount=float(doc.get("property_amount", 0.0)),
+        property_amount=0.0 if strip_financials else float(doc.get("property_amount", 0.0)),
         property_transaction_type=doc.get("property_transaction_type", "rent"),
         scheduled_at=scheduled_dt,
         assigned_to=doc.get("assigned_to"),
@@ -364,7 +364,8 @@ async def list_visits(
     total = await db.visits.count_documents(query)
     docs = await db.visits.find(query).sort("scheduled_at", 1).skip(skip).limit(limit).to_list(length=limit)
 
-    items = [await visit_doc_to_response(db, d) for d in docs]
+    is_field = user_role == "field_executive"
+    items = [await visit_doc_to_response(db, d, strip_financials=is_field) for d in docs]
 
     # Compute operational KPI metrics
     open_claims_count = await db.visits.count_documents({"claim_status": "unclaimed", "status": "scheduled"})
@@ -396,7 +397,7 @@ async def get_visit(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Visit '{visit_id}' not found.",
         )
-    return await visit_doc_to_response(db, doc)
+    return await visit_doc_to_response(db, doc, strip_financials=(current_user.get("role") == "field_executive"))
 
 
 @router.post("/{visit_id}/claim", response_model=VisitResponse)
