@@ -33,14 +33,16 @@ async def global_search(
     term = q.strip()
     escaped = re.escape(term)
     phone_norm = normalize_phone(term)
+    role = current_user.get("role", "executive")
+    user_id_str = str(current_user["_id"])
 
     matched_properties = []
     matched_customers = []
     matched_enquiries = []
     results: List[SearchResultItem] = []
 
-    # 1. Search Properties
-    if type in ("all", "properties"):
+    # 1. Search Properties (exclude rented/sold/closed/archived; hide from field_executive directory search)
+    if type in ("all", "properties") and role != "field_executive":
         prop_query_or = [
             {"property_id": {"$regex": escaped, "$options": "i"}},
             {"unit_number": {"$regex": escaped, "$options": "i"}},
@@ -53,7 +55,12 @@ async def global_search(
         if phone_norm:
             prop_query_or.append({"owner_phone_normalized": {"$regex": phone_norm}})
 
-        prop_docs = await db.properties.find({"$or": prop_query_or}).limit(limit).to_list(length=limit)
+        prop_docs = await db.properties.find({
+            "$and": [
+                {"status": {"$nin": ["archived", "rented", "sold", "closed"]}},
+                {"$or": prop_query_or},
+            ]
+        }).limit(limit).to_list(length=limit)
         for d in prop_docs:
             p_resp = property_doc_to_response(d)
             matched_properties.append(p_resp)
@@ -68,8 +75,8 @@ async def global_search(
                 )
             )
 
-    # 2. Search Customers
-    if type in ("all", "customers"):
+    # 2. Search Customers (not accessible to field_executive)
+    if type in ("all", "customers") and role != "field_executive":
         cust_query_or = [
             {"name": {"$regex": escaped, "$options": "i"}},
             {"customer_id": {"$regex": escaped, "$options": "i"}},
@@ -96,8 +103,8 @@ async def global_search(
                 )
             )
 
-    # 3. Search Enquiries
-    if type in ("all", "enquiries"):
+    # 3. Search Enquiries (isolated for executive; blocked for field_executive)
+    if type in ("all", "enquiries") and role != "field_executive":
         enq_query_or = [
             {"enquiry_id": {"$regex": escaped, "$options": "i"}},
             {"customer_name": {"$regex": escaped, "$options": "i"}},
@@ -107,7 +114,27 @@ async def global_search(
         if phone_norm:
             enq_query_or.append({"customer_phone_normalized": {"$regex": phone_norm}})
 
-        enq_docs = await db.enquiries.find({"$or": enq_query_or}).limit(limit).to_list(length=limit)
+        enq_filter: dict = {"$or": enq_query_or}
+        if role == "executive":
+            enq_filter = {
+                "$and": [
+                    enq_filter,
+                    {
+                        "$or": [
+                            {"claimed_by": user_id_str},
+                            {"assigned_to": user_id_str},
+                            {
+                                "$and": [
+                                    {"$or": [{"claimed_by": None}, {"claimed_by": {"$exists": False}}]},
+                                    {"$or": [{"assigned_to": None}, {"assigned_to": {"$exists": False}}]},
+                                ]
+                            },
+                        ]
+                    },
+                ]
+            }
+
+        enq_docs = await db.enquiries.find(enq_filter).limit(limit).to_list(length=limit)
         for d in enq_docs:
             e_resp = enquiry_doc_to_response(d)
             matched_enquiries.append(e_resp)
@@ -147,10 +174,13 @@ async def get_search_suggestions(
     term = q.strip()
     escaped = re.escape(term)
     phone_norm = normalize_phone(term)
+    role = current_user.get("role", "executive")
+    user_id_str = str(current_user["_id"])
     suggestions = []
 
-    # 1. Properties
-    if entity in ("all", "property"):
+    # 1. Properties (exclude rented/sold/closed/archived from active search/select)
+    if entity in ("all", "property") and role != "field_executive":
+        active_prop_filter = {"status": {"$nin": ["archived", "rented", "sold", "closed"]}}
         if term:
             prop_query = [
                 {"property_id": {"$regex": escaped, "$options": "i"}},
@@ -162,9 +192,9 @@ async def get_search_suggestions(
             ]
             if phone_norm:
                 prop_query.append({"owner_phone_normalized": {"$regex": phone_norm}})
-            p_find = {"$or": prop_query}
+            p_find = {"$and": [active_prop_filter, {"$or": prop_query}]}
         else:
-            p_find = {"status": "available"}
+            p_find = active_prop_filter
 
         p_docs = await db.properties.find(p_find).sort("created_at", -1).limit(limit).to_list(length=limit)
         for p in p_docs:
@@ -185,8 +215,8 @@ async def get_search_suggestions(
                 }
             })
 
-    # 2. Enquiries
-    if entity in ("all", "enquiry"):
+    # 2. Enquiries (isolated for executive; blocked for field_executive)
+    if entity in ("all", "enquiry") and role != "field_executive":
         if term:
             enq_query = [
                 {"enquiry_id": {"$regex": escaped, "$options": "i"}},
@@ -196,9 +226,28 @@ async def get_search_suggestions(
             ]
             if phone_norm:
                 enq_query.append({"customer_phone_normalized": {"$regex": phone_norm}})
-            e_find = {"$or": enq_query}
+            e_find: dict = {"$or": enq_query}
         else:
             e_find = {"status": {"$in": ["new", "in_progress", "visit_scheduled"]}}
+
+        if role == "executive":
+            e_find = {
+                "$and": [
+                    e_find,
+                    {
+                        "$or": [
+                            {"claimed_by": user_id_str},
+                            {"assigned_to": user_id_str},
+                            {
+                                "$and": [
+                                    {"$or": [{"claimed_by": None}, {"claimed_by": {"$exists": False}}]},
+                                    {"$or": [{"assigned_to": None}, {"assigned_to": {"$exists": False}}]},
+                                ]
+                            },
+                        ]
+                    },
+                ]
+            }
 
         e_docs = await db.enquiries.find(e_find).sort("created_at", -1).limit(limit).to_list(length=limit)
         for e in e_docs:
@@ -216,8 +265,8 @@ async def get_search_suggestions(
                 }
             })
 
-    # 3. Customers
-    if entity in ("all", "customer"):
+    # 3. Customers (blocked for field_executive)
+    if entity in ("all", "customer") and role != "field_executive":
         if term:
             cust_query = [
                 {"customer_id": {"$regex": escaped, "$options": "i"}},
