@@ -23,18 +23,26 @@ ACTION_LABELS = {
     "property.created": "Property Listed",
     "property.updated": "Property Details Updated",
     "property.verified": "Property Verified",
+    "property.verification_updated": "Verification Checklist Updated",
+    "property.verification_reverted": "Verification Reverted by Admin",
     "property.archived": "Property Archived",
     "property.unarchived": "Property Restored",
     "property.deleted": "Property Permanently Deleted",
-    "policy.updated": "7/15-Day Policy Updated",
+    "policy.updated": "15-Day Policy Updated",
+    "policy.task_assigned": "15-Day Policy Task Assigned",
+    "policy.task_completed": "15-Day Policy Task Completed",
     "customer.created": "Client Profile Registered",
     "customer.updated": "Client Details Updated",
     "customer.deleted": "Customer Permanently Deleted",
     "enquiry.created": "New Enquiry Logged",
-    "enquiry.claimed": "Enquiry Claimed & Locked",
+    "enquiry.claimed": "Enquiry Claimed",
     "enquiry.reassigned": "Enquiry Reassigned",
     "enquiry.status_updated": "Enquiry Status Changed",
+    "enquiry.followup_added": "Follow-Up Note Added",
+    "enquiry.aborted": "Enquiry Closed / Aborted",
     "enquiry.deleted": "Enquiry Permanently Deleted",
+    "followup.scheduled": "Follow-Up Scheduled",
+    "followup.completed": "Follow-Up Completed",
     "visit.scheduled": "Site Visit Scheduled",
     "visit.confirmed": "Site Visit Confirmed",
     "visit.rescheduled": "Site Visit Rescheduled",
@@ -44,17 +52,25 @@ ACTION_LABELS = {
     "visit.deleted": "Site Visit Permanently Deleted",
     "meeting.scheduled": "Meeting Scheduled",
     "meeting.rescheduled": "Meeting Rescheduled",
-    "meeting.deal_closed": "Meeting: Deal Closed",
-    "meeting.failed": "Meeting Failed",
+    "meeting.followup": "Meeting Follow-Up Logged",
+    "meeting.field_notified": "Field Staff Sent Meeting Notes",
+    "meeting.deal_closed": "Meeting Marked Successful",
+    "meeting.failed": "Meeting Marked Failed",
     "meeting.deleted": "Meeting Deleted",
     "deal.closing_started": "Deal Moved to Closing",
     "deal.checklist_updated": "Closing Checklist Updated",
     "deal.closed": "Deal Finalized & Closed",
-    "deal.tenure_voided": "Deal Tenure Voided",
+    "deal.abort_requested": "Deal Abort Requested",
+    "deal.abort_approved": "Deal Abort Approved",
+    "deal.abort_rejected": "Deal Abort Rejected",
+    "deal.tenure_voided": "Agreement Marked Void",
     "deal.deleted": "Deal Deleted",
-    "directive.created": "Directive Dispatched",
-    "directive.completed": "Directive Completed",
-    "directive.cancelled": "Directive Cancelled",
+    "task.dispatched": "Task Assigned",
+    "task.acknowledged": "Task Accepted",
+    "task.completed": "Task Completed",
+    "directive.created": "Task Assigned",
+    "directive.completed": "Task Completed",
+    "directive.cancelled": "Task Cancelled",
 }
 
 
@@ -130,7 +146,7 @@ def build_activity_summary(
     elif event_type == "visit.claimed":
         return f"{actor_name} claimed site visit for {target}"
     elif event_type == "directive.created":
-        return f"{actor_name} dispatched operational directive for {target}"
+        return f"{actor_name} assigned a task for {target}"
     return f"{actor_name} performed {action_label} on {target}"
 
 
@@ -165,15 +181,16 @@ async def get_audit_logs(
     entity_id: Optional[str] = None,
     actor_id: Optional[str] = None,
     category: Optional[str] = None,
+    include_admin: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
     skip: int = Query(default=0, ge=0),
     current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     db = get_database()
-    query = {}
+    query: dict = {}
 
-    if category:
-        cat = category.lower()
+    cat = (category or "").lower()
+    if cat:
         if cat == "enquiry":
             query["entity_type"] = "enquiry"
         elif cat == "properties":
@@ -182,6 +199,8 @@ async def get_audit_logs(
             query["entity_type"] = "visit"
         elif cat == "meetings":
             query["entity_type"] = "meeting"
+        elif cat == "deals":
+            query["entity_type"] = "deal"
         elif cat == "performance":
             query["event_type"] = {"$regex": r"^(deal\.|meeting\.|visit\.completed|enquiry\.created)"}
         elif cat == "users":
@@ -192,6 +211,11 @@ async def get_audit_logs(
             query["event_type"] = {"$regex": r"^policy\."}
         elif cat == "deletions":
             query["event_type"] = {"$regex": r"\.deleted$"}
+
+    # Hide Admin / Super Admin routine noise by default unless explicitly requested or drilling into a record/user
+    if not include_admin and not entity_id and not actor_id and cat not in ("admin", "deletions"):
+        if "actor_role" not in query:
+            query["actor_role"] = {"$nin": ["admin", "super_admin"]}
 
     if event_type:
         if event_type == "deletions":
@@ -215,7 +239,14 @@ async def get_audit_logs(
             {"entity_id": {"$regex": s, "$options": "i"}},
             {"actor_name": {"$regex": s, "$options": "i"}},
             {"actor_role": {"$regex": s, "$options": "i"}},
-            {"ip_address": {"$regex": s, "$options": "i"}},
+            {"details.message": {"$regex": s, "$options": "i"}},
+            {"details.notes": {"$regex": s, "$options": "i"}},
+            {"details.remarks": {"$regex": s, "$options": "i"}},
+            {"details.reason": {"$regex": s, "$options": "i"}},
+            {"details.customer_name": {"$regex": s, "$options": "i"}},
+            {"details.society_name": {"$regex": s, "$options": "i"}},
+            {"details.external_property_source": {"$regex": s, "$options": "i"}},
+            {"details.external_property_details": {"$regex": s, "$options": "i"}},
         ]
 
     total = await db.activity_events.count_documents(query)
@@ -371,3 +402,265 @@ async def get_audit_logs(
         )
 
     return AuditLogListResponse(items=items, total=total)
+
+
+@router.get("/employee-performance/{user_id}", summary="Detailed per-employee performance breakdown (Admin / Super Admin)")
+async def get_employee_performance_detail(
+    user_id: str,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    if not ObjectId.is_valid(user_id):
+        return {"user": None, "visits": {}, "enquiries": {}, "meetings": {}, "deals": {}, "other_actions": {}}
+    user_doc = await db.users.find_one({"_id": ObjectId(user_id)})
+    if not user_doc:
+        return {"user": None, "visits": {}, "enquiries": {}, "meetings": {}, "deals": {}, "other_actions": {}}
+
+    uid = str(user_doc["_id"])
+    visits = await db.visits.find({"$or": [{"assigned_to": uid}, {"scheduled_by": uid}, {"claimed_by": uid}]}).sort("created_at", -1).limit(100).to_list(100)
+    enquiries = await db.enquiries.find({"$or": [{"claimed_by": uid}, {"assigned_to": uid}, {"created_by": uid}]}).sort("created_at", -1).limit(100).to_list(100)
+    meetings = await db.meetings.find({"$or": [{"scheduled_by_id": uid}, {"responsible_user_id": uid}, {"completed_by_id": uid}]}).sort("created_at", -1).limit(100).to_list(100)
+    deals = await db.deals.find({"$or": [{"responsible_executive_id": uid}, {"created_by": uid}, {"closed_by": uid}]}).sort("created_at", -1).limit(100).to_list(100)
+    other_events = await db.activity_events.find({
+        "actor_id": uid,
+        "event_type": {"$regex": r"^(property\.verif|policy\.|task\.|followup\.)"},
+    }).sort("created_at", -1).limit(100).to_list(100)
+
+    def _clean(doc, etype, eid_key):
+        return {
+            "id": str(doc.get(eid_key) or doc.get("_id")),
+            "entity_type": etype,
+            "entity_id": str(doc.get(eid_key) or doc.get("_id")),
+            "title": doc.get("customer_name") or doc.get("society_name") or doc.get("title") or str(doc.get(eid_key) or ""),
+            "subtitle": doc.get("property_society") or doc.get("property_label") or doc.get("location") or doc.get("looking_for") or "",
+            "status": doc.get("status") or doc.get("deal_stage") or "",
+            "notes": doc.get("remarks") or doc.get("notes") or doc.get("field_notes") or doc.get("reschedule_reason") or doc.get("outcome") or "",
+            "timestamp": (doc.get("updated_at") or doc.get("created_at") or datetime.now(timezone.utc)).isoformat(),
+        }
+
+    return {
+        "user": {
+            "id": uid,
+            "full_name": user_doc.get("full_name") or user_doc.get("email"),
+            "email": user_doc.get("email"),
+            "role": user_doc.get("role", "executive"),
+        },
+        "visits": {
+            "total": len(visits),
+            "scheduled": sum(1 for v in visits if v.get("status") in ("scheduled", "confirmed", "claimed")),
+            "completed": sum(1 for v in visits if v.get("status") == "completed"),
+            "rescheduled": sum(1 for v in visits if v.get("status") == "rescheduled" or (v.get("rescheduled_count") or 0) > 0),
+            "items": [_clean(v, "visit", "visit_id") for v in visits],
+        },
+        "enquiries": {
+            "total": len(enquiries),
+            "claimed": sum(1 for e in enquiries if str(e.get("claimed_by") or "") == uid),
+            "assigned": sum(1 for e in enquiries if str(e.get("assigned_to") or "") == uid),
+            "items": [_clean(e, "enquiry", "enquiry_id") for e in enquiries],
+        },
+        "meetings": {
+            "total": len(meetings),
+            "scheduled": sum(1 for m in meetings if m.get("status") in ("scheduled", "rescheduled")),
+            "followup": sum(1 for m in meetings if m.get("status") == "meeting_followup"),
+            "deal_closed": sum(1 for m in meetings if m.get("status") == "deal_closed"),
+            "failed": sum(1 for m in meetings if m.get("status") == "meeting_fail"),
+            "items": [_clean(m, "meeting", "id") for m in meetings],
+        },
+        "deals": {
+            "total": len(deals),
+            "closing": sum(1 for d in deals if d.get("deal_stage") == "closing"),
+            "closed": sum(1 for d in deals if d.get("deal_stage") == "closed"),
+            "items": [_clean(d, "deal", "deal_id") for d in deals],
+        },
+        "other_actions": {
+            "total": len(other_events),
+            "items": [
+                {
+                    "id": str(ev["_id"]),
+                    "entity_type": ev.get("entity_type", "property"),
+                    "entity_id": str(ev.get("entity_id") or ""),
+                    "title": build_action_label(ev.get("event_type", "")),
+                    "subtitle": str(ev.get("entity_id") or ""),
+                    "status": "done",
+                    "notes": (ev.get("details") or {}).get("message") or "",
+                    "timestamp": (ev.get("created_at") or datetime.now(timezone.utc)).isoformat(),
+                }
+                for ev in other_events
+            ],
+        },
+    }
+
+
+@router.get("/15-day-policy", summary="List all 15-Day Policy properties (Admin / Super Admin)")
+async def list_15_day_policy_properties(
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    now = datetime.now(timezone.utc)
+    props = await db.properties.find({
+        "$or": [{"policy_plan": "15_days"}, {"priority_status": "top_priority"}]
+    }).sort("created_at", -1).limit(200).to_list(200)
+
+    items = []
+    for p in props:
+        start_dt = p.get("policy_start_date") or p.get("created_at")
+        days_elapsed = 0
+        days_remaining = 15
+        if start_dt:
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=timezone.utc)
+            days_elapsed = max(0, (now - start_dt).days)
+            days_remaining = max(0, 15 - days_elapsed)
+        items.append({
+            "property_id": p.get("property_id"),
+            "society_name": p.get("society_name"),
+            "unit_no": p.get("unit_no"),
+            "location": p.get("location"),
+            "owner_name": p.get("owner_name"),
+            "property_type": p.get("property_type"),
+            "transaction_type": p.get("transaction_type"),
+            "expected_amount": p.get("expected_amount"),
+            "policy_plan": p.get("policy_plan", "15_days"),
+            "policy_agreement_signed": bool(p.get("policy_agreement_signed", False)),
+            "policy_start_date": start_dt.isoformat() if start_dt else None,
+            "days_elapsed": days_elapsed,
+            "days_remaining": days_remaining,
+            "is_verified": bool(p.get("is_verified", False)),
+            "verified_by_name": p.get("verified_by_name"),
+            "policy_task_status": p.get("policy_task_status"),
+            "policy_task_assigned_to": p.get("policy_task_assigned_to"),
+            "policy_task_completed_by": p.get("policy_task_completed_by"),
+            "verification_checklist": p.get("verification_checklist") or {},
+            "verification_links": p.get("verification_links") or {},
+            "created_by_name": p.get("created_by_name"),
+            "created_at": p.get("created_at").isoformat() if p.get("created_at") else None,
+        })
+    return {"items": items, "total": len(items)}
+
+
+@router.get("/15-day-policy/{property_id}/lifecycle", summary="Full Start-to-End 15-Day Policy lifecycle for a property")
+async def get_15_day_policy_lifecycle(
+    property_id: str,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    pid = property_id.strip().upper()
+    prop = await db.properties.find_one({"property_id": pid})
+    if not prop:
+        return {"property": None, "milestones": [], "events": []}
+
+    checklist = prop.get("verification_checklist") or {}
+    links = prop.get("verification_links") or {}
+    photos_entry = checklist.get("photos_collected") or {}
+    video_entry = checklist.get("video_collected") or {}
+    posted_entry = checklist.get("posted_listed") or {}
+
+    visits = await db.visits.find({"property_id": pid}).sort("created_at", 1).to_list(100)
+    meetings = await db.meetings.find({"property_id": pid}).sort("created_at", 1).to_list(100)
+    deals = await db.deals.find({"property_id": pid}).sort("created_at", 1).to_list(50)
+    act_events = await db.activity_events.find({"entity_type": "property", "entity_id": pid}).sort("created_at", 1).to_list(200)
+
+    milestones = [
+        {
+            "key": "created",
+            "title": "1. Inventory Created",
+            "completed": True,
+            "actor_name": prop.get("created_by_name") or "Admin",
+            "timestamp": prop.get("created_at").isoformat() if prop.get("created_at") else None,
+            "details": f"{prop.get('property_type', '')} in {prop.get('society_name') or prop.get('location') or pid} • ₹{prop.get('expected_amount') or 0}",
+        },
+        {
+            "key": "media",
+            "title": "2. Photos & Live Video Collected + Media Links",
+            "completed": bool(photos_entry.get("checked") and video_entry.get("checked")),
+            "actor_name": video_entry.get("by_name") or photos_entry.get("by_name") or prop.get("verified_by_name") or "Pending",
+            "timestamp": video_entry.get("at") or photos_entry.get("at"),
+            "details": " | ".join(filter(None, [
+                f"Photos: {'Yes' if photos_entry.get('checked') else 'No'}",
+                f"Live Video: {'Yes' if video_entry.get('checked') else 'No'}",
+                links.get("drive_link") and f"Drive: {links['drive_link']}",
+                links.get("youtube_link") and f"YouTube: {links['youtube_link']}",
+                links.get("instagram_link") and f"Instagram: {links['instagram_link']}",
+            ])),
+        },
+        {
+            "key": "posted",
+            "title": "3. Posted / Listed (15-Day Urgent)",
+            "completed": bool(posted_entry.get("checked") or prop.get("policy_task_status") == "COMPLETED"),
+            "actor_name": posted_entry.get("by_name") or prop.get("policy_task_completed_by") or prop.get("policy_task_assigned_to") or "Pending",
+            "timestamp": posted_entry.get("at") or (prop.get("policy_task_completed_at").isoformat() if prop.get("policy_task_completed_at") else None),
+            "details": f"Task Status: {prop.get('policy_task_status') or ('Completed' if posted_entry.get('checked') else 'Pending')}",
+        },
+        {
+            "key": "verification",
+            "title": "4. Verification & Admin Review",
+            "completed": bool(prop.get("is_verified")),
+            "actor_name": prop.get("verified_by_name") or "Pending",
+            "timestamp": prop.get("verified_at").isoformat() if prop.get("verified_at") else None,
+            "details": (
+                f"Reverted by Admin: {prop.get('verification_revert_reason')}"
+                if prop.get("verification_revert_reason") and not prop.get("is_verified")
+                else ("Verified & Admin Notified" if prop.get("is_verified") else "Awaiting Verification")
+            ),
+        },
+        {
+            "key": "visits",
+            "title": f"5. Site Visits ({len(visits)})",
+            "completed": len(visits) > 0,
+            "actor_name": visits[-1].get("assigned_to_name") or visits[-1].get("scheduled_by_name") if visits else "None yet",
+            "timestamp": visits[-1].get("scheduled_at").isoformat() if visits and visits[-1].get("scheduled_at") else None,
+            "details": "; ".join(
+                f"{v.get('visit_id')}: {v.get('status')} ({v.get('outcome') or v.get('remarks') or 'Scheduled'})"
+                for v in visits
+            ) or "No visits scheduled yet.",
+        },
+        {
+            "key": "meetings",
+            "title": f"6. Meetings & Token ({len(meetings)})",
+            "completed": len(meetings) > 0,
+            "actor_name": meetings[-1].get("completed_by_name") or meetings[-1].get("scheduled_by_name") if meetings else "None yet",
+            "timestamp": meetings[-1].get("scheduled_at").isoformat() if meetings and meetings[-1].get("scheduled_at") else None,
+            "details": "; ".join(
+                f"{m.get('id')}: {m.get('status')} ({m.get('notes') or m.get('field_notes') or 'Scheduled'})"
+                for m in meetings
+            ) or "No meetings scheduled yet.",
+        },
+        {
+            "key": "deals",
+            "title": f"7. Deal Closing / Closed / Void ({len(deals)})",
+            "completed": any(d.get("deal_stage") == "closed" for d in deals),
+            "actor_name": deals[-1].get("responsible_executive_name") if deals else "None yet",
+            "timestamp": deals[-1].get("updated_at").isoformat() if deals and deals[-1].get("updated_at") else None,
+            "details": "; ".join(
+                f"{d.get('deal_id')}: {str(d.get('deal_stage', '')).upper()}"
+                for d in deals
+            ) or "No deal initiated yet.",
+        },
+    ]
+
+    events = [
+        {
+            "id": str(ev["_id"]),
+            "action_label": build_action_label(ev.get("event_type", "")),
+            "actor_name": ev.get("actor_name") or "Staff",
+            "actor_role": ev.get("actor_role") or "user",
+            "details": ev.get("details") or {},
+            "timestamp": ev.get("created_at").isoformat() if ev.get("created_at") else None,
+        }
+        for ev in act_events
+    ]
+
+    return {
+        "property": {
+            "property_id": pid,
+            "society_name": prop.get("society_name"),
+            "unit_no": prop.get("unit_no"),
+            "location": prop.get("location"),
+            "owner_name": prop.get("owner_name"),
+            "is_verified": bool(prop.get("is_verified")),
+            "policy_plan": prop.get("policy_plan", "15_days"),
+            "policy_agreement_signed": bool(prop.get("policy_agreement_signed")),
+        },
+        "milestones": milestones,
+        "events": events,
+    }

@@ -29,6 +29,10 @@ class MeetingCompleteRequest(BaseModel):
     token_notes: Optional[str] = None
 
 
+class MeetingFieldNotifyRequest(BaseModel):
+    notes: str = Field(..., min_length=3)
+
+
 class MeetingResponse(BaseModel):
     id: str
     enquiry_id: str
@@ -54,6 +58,10 @@ class MeetingResponse(BaseModel):
     completed_by_id: Optional[str] = None
     completed_by_name: Optional[str] = None
     completed_at: Optional[datetime] = None
+    field_notes: Optional[str] = None
+    field_notified_by_id: Optional[str] = None
+    field_notified_by_name: Optional[str] = None
+    field_notified_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 

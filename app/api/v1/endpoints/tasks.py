@@ -143,7 +143,7 @@ async def create_task(
         db=db,
         user_id=str(target_emp["_id"]),
         title=f"New Task: {payload.title}",
-        body=f"Assigned by {current_user.get('full_name', 'Admin')}. Standard {payload.sla_minutes}m SLA response required.",
+        body=f"Assigned by {current_user.get('full_name', 'Admin')}. Please review and mark done when completed.",
         notification_type="task_assigned",
         entity_type="task",
         entity_id=task_id,
@@ -179,7 +179,7 @@ async def list_tasks(
     db = get_database()
     query: dict = {}
 
-    if current_user["role"] == "executive":
+    if current_user["role"] in ("executive", "field_executive"):
         query["assigned_to"] = str(current_user["_id"])
     elif assigned_to:
         query["assigned_to"] = assigned_to
@@ -203,7 +203,7 @@ async def list_tasks(
     docs = await db.tasks.find(query).sort("created_at", -1).skip(skip).limit(limit).to_list(length=limit)
     items = [await task_doc_to_response(db, d) for d in docs]
 
-    base_scope = {"assigned_to": str(current_user["_id"])} if current_user["role"] == "executive" else {}
+    base_scope = {"assigned_to": str(current_user["_id"])} if current_user["role"] in ("executive", "field_executive") else {}
     pending_ack = await db.tasks.count_documents({**base_scope, "status": "pending"})
     in_progress = await db.tasks.count_documents({**base_scope, "status": {"$in": ["acknowledged", "in_progress"]}})
     completed = await db.tasks.count_documents({**base_scope, "status": "completed"})
@@ -226,6 +226,8 @@ async def get_task(
     doc = await get_task_doc(db, task_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
+    if current_user["role"] in ("executive", "field_executive") and str(doc.get("assigned_to") or "") != str(current_user["_id"]):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only view tasks assigned to you.")
     return await task_doc_to_response(db, doc)
 
 
@@ -247,8 +249,8 @@ async def acknowledge_task(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
 
-    if current_user["role"] == "executive" and doc["assigned_to"] != user_id_str:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only acknowledge tasks assigned to you.")
+    if str(doc.get("assigned_to") or "") != user_id_str:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the assigned person can accept or reply to this task.")
 
     update_fields = {
         "status": "acknowledged",
@@ -268,8 +270,8 @@ async def acknowledge_task(
     await create_in_app_notification(
         db=db,
         user_id=doc["assigned_by"],
-        title="Directive Acknowledged",
-        body=f"{current_user.get('full_name', 'Executive')} acknowledged task #{doc['task_id']}: '{doc['title']}'.",
+        title="Task Accepted",
+        body=f"{current_user.get('full_name', 'Team member')} accepted task #{doc['task_id']}: '{doc['title']}'.",
         notification_type="task_assigned",
         entity_type="task",
         entity_id=doc["task_id"],
@@ -302,6 +304,8 @@ async def complete_task(
     doc = await get_task_doc(db, task_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
+    if str(doc.get("assigned_to") or "") != user_id_str:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the assigned person can complete this task.")
 
     updated = await db.tasks.find_one_and_update(
         {"_id": doc["_id"]},
@@ -363,7 +367,7 @@ async def cancel_task(
 @router.post("/announcements/create", response_model=AnnouncementResponse, status_code=status.HTTP_201_CREATED)
 async def create_announcement(
     payload: AnnouncementCreate,
-    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+    current_user: dict = Depends(require_roles(["super_admin"])),
 ):
     """Post branch notice or company-wide announcement."""
     db = get_database()
@@ -385,11 +389,11 @@ async def create_announcement(
     doc["_id"] = result.inserted_id
 
     # Broadcast notification to target audience
-    target_roles = ["executive", "admin", "super_admin"] if payload.audience == "all" else [payload.audience]
+    target_roles = ["executive", "field_executive", "admin", "super_admin"] if payload.audience == "all" else [payload.audience]
     await broadcast_notification(
         db=db,
         target_roles=target_roles,
-        title=f"BRANCH NOTICE: {payload.title}",
+        title=f"Announcement: {payload.title}",
         body=payload.body[:150] + ("..." if len(payload.body) > 150 else ""),
         notification_type="announcement",
         entity_type="announcement",

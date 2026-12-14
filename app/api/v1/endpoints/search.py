@@ -228,7 +228,7 @@ async def get_search_suggestions(
                 enq_query.append({"customer_phone_normalized": {"$regex": phone_norm}})
             e_find: dict = {"$or": enq_query}
         else:
-            e_find = {"status": {"$in": ["new", "in_progress", "visit_scheduled"]}}
+            e_find = {"status": {"$nin": ["deal_closed", "aborted", "closed", "fulfilled"]}}
 
         if role == "executive":
             e_find = {

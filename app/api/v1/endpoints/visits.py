@@ -21,6 +21,7 @@ from backend.app.schemas.visit import (
 from backend.app.schemas.deal import DealResponse
 from backend.app.services.property_service import log_activity
 from backend.app.services.sequence_service import generate_visit_id, generate_deal_id
+from backend.app.services.schedule_guard import check_assignee_time_conflict
 from backend.app.services.notification_service import create_in_app_notification, broadcast_notification
 from backend.app.api.v1.endpoints.properties import get_property_doc
 from backend.app.api.v1.endpoints.enquiries import get_enquiry_doc
@@ -162,9 +163,12 @@ async def create_visit(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Property '{prop['property_id']}' is {prop.get('status')} and not available for visits.",
             )
-        # Guard 1: Prevent duplicate active visit for same (customer_id, property_id)
+        # Guard 1: Prevent duplicate active visit for same customer/enquiry + property
         dup_visit = await db.visits.find_one({
-            "customer_id": enquiry["customer_id"],
+            "$or": [
+                {"customer_id": enquiry["customer_id"]},
+                {"enquiry_id": enquiry["enquiry_id"]},
+            ],
             "property_id": prop["property_id"],
             "status": {"$in": ["scheduled", "confirmed", "rescheduled", "claimed"]},
         })
@@ -198,6 +202,8 @@ async def create_visit(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot schedule a visit in the past. Please choose a current or future date/time.",
         )
+
+    await check_assignee_time_conflict(db, assigned_to, scheduled_utc)
 
     prop_id_val = "OTHER" if is_other_prop else prop["property_id"]
     prop_soc_val = (payload.external_property_label or "Other / External Property") if is_other_prop else prop.get("society_name", "")
@@ -553,10 +559,13 @@ async def complete_visit(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
-    if actor_role == "executive":
+    if actor_role == "executive" and not (
+        str(doc.get("assigned_to") or "") == user_id_str
+        or (doc.get("assignment_type") == "self" and str(doc.get("scheduled_by") or "") == user_id_str)
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Executives cannot complete or close visits; only Admin or Field Executive can complete visits. You may reschedule.",
+            detail="Executives can only complete visits that are self-assigned or assigned to them. You may reschedule.",
         )
 
     # Addendum Rule 3: Mandatory visit notes when Field Executive marks Visit Completed
@@ -736,6 +745,8 @@ async def reschedule_visit(
             detail="Cannot reschedule a visit to a past date/time.",
         )
 
+    await check_assignee_time_conflict(db, doc.get("assigned_to"), new_sched_utc, exclude_visit_id=doc["visit_id"])
+
     reason_label = f"[Did Not Happen] {payload.reason}" if getattr(payload, "did_not_happen", False) else payload.reason
     updated_doc = await db.visits.find_one_and_update(
         {"_id": doc["_id"], "status": {"$ne": "completed"}},
@@ -797,10 +808,13 @@ async def cancel_visit(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
-    if actor_role == "executive":
+    if actor_role == "executive" and not (
+        str(doc.get("assigned_to") or "") == user_id_str
+        or (doc.get("assignment_type") == "self" and str(doc.get("scheduled_by") or "") == user_id_str)
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Executives cannot complete or close visits; only Admin or Field Executive can complete visits. You may reschedule.",
+            detail="Executives can only complete visits that are self-assigned or assigned to them. You may reschedule.",
         )
 
     # Addendum Rule 3: Mandatory visit notes when Field Executive marks Visit Completed
@@ -862,12 +876,6 @@ async def reassign_visit(
 
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
-
-    if actor_role == "executive":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Executives cannot complete or close visits; only Admin or Field Executive can complete visits. You may reschedule.",
-        )
 
     # Verify target executive exists
     target_user = await db.users.find_one({

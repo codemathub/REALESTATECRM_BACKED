@@ -246,7 +246,7 @@ async def create_enquiry(
         await broadcast_notification(
             db=db,
             target_roles=["executive"],
-            title=f"New Unclaimed Lead: {customer['name']}",
+            title=f"New Open Pool Lead: {customer['name']}",
             body=f"Looking for {enq_in.looking_for} ({enq_in.transaction_type.upper()}). Tap to claim this lead!",
             notification_type="lead_unclaimed",
             entity_type="enquiry",
@@ -369,7 +369,7 @@ async def reassign_enquiry(
 
     new_user_id = payload.get("executive_id") or payload.get("assigned_to")
     now = datetime.now(timezone.utc)
-    prev_name = doc.get("claimed_by_name") or doc.get("responsible_employee_name") or "Unclaimed"
+    prev_name = doc.get("claimed_by_name") or doc.get("responsible_employee_name") or "Open Pool"
 
     if not new_user_id:
         # Unlock back to unclaimed open pool
@@ -390,7 +390,7 @@ async def reassign_enquiry(
                 }
             },
         )
-        new_name = "Unclaimed Open Pool"
+        new_name = "Open Pool"
     else:
         target = await db.users.find_one({"_id": ObjectId(new_user_id)}) if ObjectId.is_valid(str(new_user_id)) else None
         if not target:

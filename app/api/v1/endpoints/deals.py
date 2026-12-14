@@ -550,23 +550,39 @@ async def get_deal_timeline(
     if role == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
         raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can view this deal timeline")
 
-    logs = await db.activity_events.find({
-        "$or": [
-            {"entity_type": "deal", "entity_id": canonical_id},
-            {"details.deal_id": canonical_id},
-        ]
-    }).sort("created_at", -1).to_list(length=200)
+    enq_id = deal.get("enquiry_id")
+    prop_id = deal.get("property_id")
+    or_clauses: List[Dict[str, Any]] = [
+        {"entity_type": "deal", "entity_id": canonical_id},
+        {"details.deal_id": canonical_id},
+    ]
+    if enq_id:
+        or_clauses.append({"entity_type": "enquiry", "entity_id": enq_id})
+        or_clauses.append({"details.enquiry_id": enq_id})
+    if prop_id and prop_id != "OTHER":
+        or_clauses.append({"entity_type": "property", "entity_id": prop_id})
+
+    logs = await db.activity_events.find({"$or": or_clauses}).sort("created_at", 1).to_list(length=400)
+    seen_keys = set()
+    timeline_items = []
+    for l in logs:
+        det = l.get("details") or {}
+        msg = det.get("message") or det.get("reason") or det.get("notes") or det.get("remarks") or l.get("event_type", "")
+        ts = ensure_utc(l.get("created_at"))
+        dedup_key = (l.get("event_type"), ts.isoformat() if ts else "", msg)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        timeline_items.append({
+            "event_type": l.get("event_type"),
+            "actor_name": l.get("actor_name") or "Staff",
+            "actor_role": l.get("actor_role") or "",
+            "message": msg,
+            "details": det,
+            "created_at": ts,
+        })
+
     return {
         "deal_id": canonical_id,
-        "items": [
-            {
-                "event_type": l.get("event_type"),
-                "actor_name": l.get("actor_name") or "Staff",
-                "actor_role": l.get("actor_role") or "",
-                "message": (l.get("details") or {}).get("message") or (l.get("details") or {}).get("reason") or l.get("event_type"),
-                "details": l.get("details") or {},
-                "created_at": ensure_utc(l.get("created_at")),
-            }
-            for l in logs
-        ],
+        "items": timeline_items,
     }

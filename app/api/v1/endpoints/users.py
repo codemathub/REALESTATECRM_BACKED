@@ -75,7 +75,7 @@ async def create_user_direct(
         if req.role not in ["executive", "field_executive"]:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admins can only provision Executive or Field Sales accounts. Only Super Admin can create Admin accounts.",
+                detail="Admins can only create Executive or Field Executive accounts. Only Super Admin can create Admin accounts.",
             )
     else:
         if req.role not in ["admin", "executive", "field_executive"]:

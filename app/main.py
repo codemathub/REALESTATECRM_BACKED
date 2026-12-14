@@ -8,8 +8,9 @@ if _project_root not in sys.path:
 
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from backend.app.core.config import settings
 from backend.app.core.database import connect_to_mongo, close_mongo_connection
 from backend.app.api.v1.router import api_v1_router
@@ -57,6 +58,15 @@ app.add_middleware(
 
 # Mount versioned API routes
 app.include_router(api_v1_router, prefix=settings.API_V1_PREFIX)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.exception(f"Unhandled server error on {request.method} {request.url.path}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Something went wrong on the server. Please try again."},
+    )
 
 
 @app.get("/", tags=["Root"])

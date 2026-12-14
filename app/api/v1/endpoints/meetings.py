@@ -11,6 +11,7 @@ from backend.app.core.deps import get_current_user, require_roles
 from backend.app.schemas.meeting import (
     MeetingCompleteRequest,
     MeetingCreate,
+    MeetingFieldNotifyRequest,
     MeetingListResponse,
     MeetingRescheduleRequest,
     MeetingResponse,
@@ -18,6 +19,7 @@ from backend.app.schemas.meeting import (
 from backend.app.services.notification_service import create_in_app_notification
 from backend.app.services.property_service import log_activity
 from backend.app.services.sequence_service import generate_meeting_id
+from backend.app.services.schedule_guard import check_assignee_time_conflict
 
 router = APIRouter()
 
@@ -48,6 +50,10 @@ def _serialize_meeting(doc: Dict[str, Any]) -> MeetingResponse:
         completed_by_id=doc.get("completed_by_id"),
         completed_by_name=doc.get("completed_by_name"),
         completed_at=ensure_utc(doc["completed_at"]) if doc.get("completed_at") else None,
+        field_notes=doc.get("field_notes"),
+        field_notified_by_id=doc.get("field_notified_by_id"),
+        field_notified_by_name=doc.get("field_notified_by_name"),
+        field_notified_at=ensure_utc(doc["field_notified_at"]) if doc.get("field_notified_at") else None,
         created_at=ensure_utc(doc["created_at"]),
         updated_at=ensure_utc(doc["updated_at"]),
     )
@@ -159,6 +165,8 @@ async def schedule_meeting(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot schedule a meeting in the past. Please choose a current or future date/time.",
         )
+    resp_uid = payload.responsible_user_id or str(current_user["_id"])
+    await check_assignee_time_conflict(db, resp_uid, sched_utc)
     meeting_id = await generate_meeting_id(db)
     prop_label = (
         payload.location or "Outside / Broker Property"
@@ -269,8 +277,11 @@ async def reschedule_meeting(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
-    if actor_role == "field_executive" and meeting.get("responsible_user_id") != actor_id:
-        raise HTTPException(status_code=403, detail="Field Executives can only reschedule meetings assigned to them")
+    if actor_role == "field_executive":
+        raise HTTPException(
+            status_code=403,
+            detail="Field Executives cannot reschedule or modify assigned meetings; please notify the Executive with notes.",
+        )
     if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id and meeting.get("responsible_user_id") != actor_id:
         enq = await get_enquiry_doc(db, meeting["enquiry_id"])
         owner_id = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to")
@@ -284,6 +295,7 @@ async def reschedule_meeting(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot reschedule a meeting to a past date/time.",
         )
+    await check_assignee_time_conflict(db, meeting.get("responsible_user_id"), new_sched_utc, exclude_meeting_id=canonical_id)
     new_count = int(meeting.get("rescheduled_count", 0)) + 1
     await db.meetings.update_one(
         {"id": canonical_id},
@@ -363,8 +375,11 @@ async def complete_meeting(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
-    if actor_role == "field_executive" and meeting.get("responsible_user_id") != actor_id:
-        raise HTTPException(status_code=403, detail="Field Executives can only reschedule meetings assigned to them")
+    if actor_role == "field_executive":
+        raise HTTPException(
+            status_code=403,
+            detail="Field Executives cannot reschedule or modify assigned meetings; please notify the Executive with notes.",
+        )
     if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id and meeting.get("responsible_user_id") != actor_id:
         enq = await get_enquiry_doc(db, meeting["enquiry_id"])
         owner_id = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to")
@@ -464,6 +479,100 @@ async def complete_meeting(
         actor_name=actor_name,
         actor_role=actor_role,
         details={"meeting_id": meeting_id, "enquiry_id": meeting["enquiry_id"], "outcome": payload.outcome, "reason": payload.reason, "message": msg},
+    )
+    return _serialize_meeting(updated)
+
+
+@router.post("/{meeting_id}/notify-executive", response_model=MeetingResponse)
+async def notify_executive_from_meeting(
+    meeting_id: str,
+    payload: MeetingFieldNotifyRequest,
+    current_user: Dict[str, Any] = Depends(require_roles(["field_executive"])),
+):
+    """Allow an assigned Field Executive to send meeting notes to the handling Executive so they can complete the meeting and start documentation."""
+    db = get_database()
+    meeting = await _get_meeting_doc(db, meeting_id)
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    canonical_id = meeting["id"]
+    if meeting.get("status") in ("deal_closed", "meeting_fail", "cancelled"):
+        raise HTTPException(status_code=400, detail="Meeting is already completed or cancelled")
+
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Field Executive"
+    actor_role = current_user.get("role", "field_executive")
+
+    if str(meeting.get("responsible_user_id") or "") != actor_id:
+        raise HTTPException(status_code=403, detail="You can only send notes for meetings assigned to you")
+
+    clean_notes = payload.notes.strip()
+    if len(clean_notes) < 3:
+        raise HTTPException(status_code=400, detail="Please enter meeting notes before notifying the Executive.")
+
+    now = datetime.now(timezone.utc)
+    updated = await db.meetings.find_one_and_update(
+        {"id": canonical_id},
+        {
+            "$set": {
+                "field_notes": clean_notes,
+                "field_notified_by_id": actor_id,
+                "field_notified_by_name": actor_name,
+                "field_notified_at": now,
+                "updated_at": now,
+            }
+        },
+        return_document=True,
+    )
+
+    enq_doc = await get_enquiry_doc(db, meeting["enquiry_id"])
+    notify_targets = set()
+    exec_owner = (enq_doc or {}).get("claimed_by") or (enq_doc or {}).get("assigned_to")
+    if exec_owner and str(exec_owner) != actor_id:
+        notify_targets.add(str(exec_owner))
+    if meeting.get("scheduled_by_id") and str(meeting.get("scheduled_by_id")) != actor_id:
+        notify_targets.add(str(meeting["scheduled_by_id"]))
+
+    for target_uid in notify_targets:
+        await create_in_app_notification(
+            db=db,
+            user_id=target_uid,
+            title=f"Meeting {canonical_id}: Ready to Complete & Start Documentation",
+            body=f"{actor_name} sent notes for {meeting.get('customer_name') or meeting['enquiry_id']}: {clean_notes}. Complete the meeting and start documentation.",
+            notification_type="meeting_ready_to_complete",
+            entity_type="enquiry",
+            entity_id=meeting["enquiry_id"],
+        )
+
+    msg = f"Field Executive {actor_name} notified Executive to complete Meeting {canonical_id}: {clean_notes}"
+    await log_activity(
+        db=db,
+        event_type="meeting.field_notified",
+        entity_type="meeting",
+        entity_id=canonical_id,
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": canonical_id, "enquiry_id": meeting["enquiry_id"], "notes": clean_notes, "message": msg},
+    )
+    await log_activity(
+        db=db,
+        event_type="meeting.field_notified",
+        entity_type="enquiry",
+        entity_id=meeting["enquiry_id"],
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": canonical_id, "notes": clean_notes, "message": msg},
+    )
+    await log_activity(
+        db=db,
+        event_type="meeting.field_notified",
+        entity_type="property",
+        entity_id=meeting["property_id"],
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={"meeting_id": canonical_id, "enquiry_id": meeting["enquiry_id"], "notes": clean_notes, "message": msg},
     )
     return _serialize_meeting(updated)
 

@@ -26,6 +26,57 @@ from backend.app.services.notification_service import create_in_app_notification
 router = APIRouter()
 
 
+async def _notify_admin_15day_pending(db, prop_doc: dict):
+    """Notify Admin/Super Admin with inventory details when any of the 3 15-Day Policy items (Photos, Video, Posting/Listing) is not done."""
+    if not prop_doc:
+        return
+    is_15 = prop_doc.get("policy_plan") == "15_days" or prop_doc.get("priority_status") == "top_priority"
+    if not is_15:
+        return
+    if prop_doc.get("status") in ("rented", "sold", "closed", "archived"):
+        return
+    vc = prop_doc.get("verification_checklist") or {}
+    missing = []
+    if not bool((vc.get("photos_collected") or {}).get("checked")):
+        missing.append("Photos Capture")
+    if not bool((vc.get("video_collected") or {}).get("checked")):
+        missing.append("Video Capture")
+    if not bool((vc.get("posted_listed") or {}).get("checked")):
+        missing.append("Posting & Listing")
+    if not missing:
+        return
+
+    pid = prop_doc["property_id"]
+    society = prop_doc.get("society_name") or prop_doc.get("location") or pid
+    ptype = prop_doc.get("property_type") or "Property"
+    ttype = str(prop_doc.get("transaction_type") or "rent").upper()
+    amt = float(prop_doc.get("expected_amount") or 0)
+    owner = prop_doc.get("owner_name") or "Owner"
+    loc = prop_doc.get("location") or ""
+    body = f"{ptype} ({ttype}) in {society}{', ' + loc if loc else ''} • ₹{amt:,.0f} • Owner: {owner}. Pending: {', '.join(missing)}."
+
+    # Avoid duplicate identical unread alerts for the same property
+    existing_unread = await db.notifications.find_one({
+        "entity_type": "property",
+        "entity_id": pid,
+        "notification_type": "policy_15_pending",
+        "is_read": False,
+        "body": body,
+    })
+    if existing_unread:
+        return
+
+    await broadcast_notification(
+        db=db,
+        target_roles=["super_admin", "admin"],
+        title=f"15-Day Policy Pending: {pid} ({society})",
+        body=body,
+        notification_type="policy_15_pending",
+        entity_type="property",
+        entity_id=pid,
+    )
+
+
 async def get_property_doc(db, property_id: str):
     """Fetch property by property_id or MongoDB _id."""
     clean = str(property_id).strip()
@@ -356,6 +407,8 @@ async def create_property(
                 },
             )
 
+            await _notify_admin_15day_pending(db, doc)
+
             return property_doc_to_response(doc)
         except DuplicateKeyError:
             if attempt == max_retries - 1:
@@ -653,15 +706,30 @@ async def get_property_timeline(
 
     # Collect all activity events for this property + linked visits & meetings
     events = []
+    has_created_event = False
     act_cursor = db.activity_events.find({"entity_type": "property", "entity_id": pid}).sort("created_at", -1).limit(100)
     for a in await act_cursor.to_list(length=100):
+        ev_type = a.get("event_type", "property.activity")
+        if ev_type == "property.created":
+            has_created_event = True
         ts = ensure_utc(a.get("created_at"))
         events.append({
             "id": str(a["_id"]),
-            "event_type": a.get("event_type", "property.activity"),
+            "event_type": ev_type,
             "actor_name": a.get("actor_name") or a.get("actor_role", "System"),
             "actor_role": a.get("actor_role", "system"),
             "details": a.get("details") or {},
+            "timestamp": ts.isoformat() if ts else None,
+        })
+
+    if not has_created_event and doc.get("created_at"):
+        ts = ensure_utc(doc.get("created_at"))
+        events.append({
+            "id": f"prop-created-{pid}",
+            "event_type": "property.created",
+            "actor_name": doc.get("created_by_name") or "Admin",
+            "actor_role": "admin",
+            "details": {"message": f"Inventory {pid} created ({doc.get('society_name') or doc.get('location') or 'Property'})"},
             "timestamp": ts.isoformat() if ts else None,
         })
 
@@ -672,7 +740,7 @@ async def get_property_timeline(
         events.append({
             "id": f"visit-{v['_id']}",
             "event_type": f"visit.{v.get('status', 'scheduled')}",
-            "actor_name": v.get("assigned_name") or v.get("created_by_name") or "Staff",
+            "actor_name": v.get("assigned_to_name") or v.get("assigned_name") or v.get("scheduled_by_name") or v.get("created_by_name") or "Staff",
             "actor_role": "field_executive",
             "details": {
                 "visit_id": v.get("visit_id"),
@@ -681,6 +749,7 @@ async def get_property_timeline(
                 "outcome": v.get("outcome"),
                 "remarks": v.get("remarks"),
                 "reschedule_reason": v.get("reschedule_reason"),
+                "message": f"Visit {v.get('visit_id')} ({v.get('status', 'scheduled')}) for {v.get('customer_name') or v.get('enquiry_id')}",
             },
             "timestamp": ts.isoformat() if ts else None,
         })
@@ -691,14 +760,15 @@ async def get_property_timeline(
         events.append({
             "id": f"meeting-{m['_id']}",
             "event_type": f"meeting.{m.get('status', 'scheduled')}",
-            "actor_name": m.get("scheduled_by_name") or "Executive",
+            "actor_name": m.get("completed_by_name") or m.get("responsible_user_name") or m.get("scheduled_by_name") or "Executive",
             "actor_role": "executive",
             "details": {
-                "meeting_id": m.get("meeting_id"),
+                "meeting_id": m.get("id") or m.get("meeting_id"),
                 "customer_name": m.get("customer_name"),
                 "status": m.get("status"),
-                "notes": m.get("notes"),
-                "failure_reason": m.get("failure_reason"),
+                "notes": m.get("notes") or m.get("field_notes"),
+                "failure_reason": m.get("outcome_reason") or m.get("failure_reason"),
+                "message": f"Meeting {m.get('id') or m.get('meeting_id')} ({m.get('status', 'scheduled')}) for {m.get('customer_name') or m.get('enquiry_id')}",
             },
             "timestamp": ts.isoformat() if ts else None,
         })
@@ -963,11 +1033,7 @@ async def update_verification_checklist(
 
     checklist = dict(existing.get("verification_checklist") or {})
     all_keys = ["photos_collected", "video_collected"] if actor_role == "executive" else ["photos_collected", "video_collected", "posted_listed"]
-    required_keys = (
-        ["photos_collected", "video_collected", "posted_listed"]
-        if (existing.get("policy_plan") == "15_days" and actor_role != "executive")
-        else ["photos_collected", "video_collected"]
-    )
+    required_keys = ["photos_collected", "video_collected"]
     changed = []
     for k in all_keys:
         if k in payload:
@@ -999,9 +1065,14 @@ async def update_verification_checklist(
     updated = await db.properties.find_one({"property_id": existing["property_id"]})
 
     links_summary = ", ".join(f"{k.replace('_link', '')}: {v}" for k, v in v_links.items() if v)
+    event_name = (
+        "policy.updated"
+        if ("posted_listed" in payload and existing.get("policy_plan") == "15_days")
+        else ("property.verified" if all_done else "property.verification_updated")
+    )
     await log_activity(
         db=db,
-        event_type="property.verified" if all_done else "property.verification_updated",
+        event_type=event_name,
         entity_type="property",
         entity_id=existing["property_id"],
         actor_id=str(current_user["_id"]),
@@ -1014,7 +1085,7 @@ async def update_verification_checklist(
             "message": f"Verification updated by {actor_name} ({', '.join(changed)})" + (f" • Links: {links_summary}" if links_summary else ""),
         },
     )
-    if all_done and actor_role == "executive":
+    if all_done and (not existing.get("is_verified") or actor_role == "executive"):
         await broadcast_notification(
             db=db,
             target_roles=["super_admin", "admin"],
@@ -1024,6 +1095,7 @@ async def update_verification_checklist(
             entity_type="property",
             entity_id=existing["property_id"],
         )
+    await _notify_admin_15day_pending(db, updated)
     return property_doc_to_response(updated)
 
 
