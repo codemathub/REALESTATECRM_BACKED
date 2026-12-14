@@ -259,11 +259,11 @@ async def list_users(
     ]
 
 
-@router.post("/{user_id}/deactivate", summary="Super Admin only: Deactivate user account")
+@router.post("/{user_id}/deactivate", summary="Admin / Super Admin: Deactivate user account")
 async def deactivate_user(
     user_id: str,
     request: Request,
-    current_user: dict = Depends(require_roles(["super_admin"])),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     db = get_database()
     try:
@@ -277,6 +277,8 @@ async def deactivate_user(
 
     if target.get("role") == "super_admin":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot deactivate the Super Admin account")
+    if current_user.get("role") == "admin" and target.get("role") == "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only Super Admin can deactivate Admin accounts")
 
     now = datetime.now(timezone.utc)
 
@@ -305,11 +307,11 @@ async def deactivate_user(
     return {"message": f"User account {target['email']} has been deactivated and all active sessions revoked."}
 
 
-@router.post("/{user_id}/reactivate", summary="Super Admin only: Reactivate user account")
+@router.post("/{user_id}/reactivate", summary="Admin / Super Admin: Reactivate user account")
 async def reactivate_user(
     user_id: str,
     request: Request,
-    current_user: dict = Depends(require_roles(["super_admin"])),
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     db = get_database()
     try:
@@ -320,6 +322,8 @@ async def reactivate_user(
     target = await db.users.find_one({"_id": target_obj_id})
     if not target:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User account not found")
+    if current_user.get("role") == "admin" and target.get("role") in ("super_admin", "admin"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only Super Admin can reactivate Admin accounts")
 
     now = datetime.now(timezone.utc)
     await db.users.update_one(
