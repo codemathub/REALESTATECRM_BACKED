@@ -15,6 +15,7 @@ from backend.app.schemas.meeting import (
     MeetingRescheduleRequest,
     MeetingResponse,
 )
+from backend.app.services.notification_service import create_in_app_notification
 from backend.app.services.property_service import log_activity
 from backend.app.services.sequence_service import generate_meeting_id
 
@@ -36,6 +37,8 @@ def _serialize_meeting(doc: Dict[str, Any]) -> MeetingResponse:
         notes=doc.get("notes"),
         status=doc.get("status", "scheduled"),
         outcome_reason=doc.get("outcome_reason"),
+        token_amount=doc.get("token_amount"),
+        token_notes=doc.get("token_notes"),
         reschedule_reason=doc.get("reschedule_reason"),
         rescheduled_count=doc.get("rescheduled_count", 0),
         scheduled_by_id=doc["scheduled_by_id"],
@@ -309,6 +312,10 @@ async def complete_meeting(
 
     if payload.outcome == "meeting_fail" and not (payload.reason and payload.reason.strip()):
         raise HTTPException(status_code=400, detail="Please enter a reason when marking a meeting as failed")
+    if payload.outcome in ("meeting_followup", "deal_closed") and not (payload.notes and len(payload.notes.strip()) >= 3):
+        raise HTTPException(status_code=400, detail="Meeting notes (what happened in the meeting) are mandatory.")
+    if payload.outcome == "deal_closed" and payload.token_amount is None and not (payload.token_notes and payload.token_notes.strip()):
+        raise HTTPException(status_code=400, detail="Token details (amount or token notes) are required when marking a meeting successful.")
 
     now = datetime.now(timezone.utc)
     await db.meetings.update_one(
@@ -317,21 +324,46 @@ async def complete_meeting(
             "$set": {
                 "status": payload.outcome,
                 "outcome_reason": payload.reason.strip() if payload.reason else None,
-                "notes": payload.notes or meeting.get("notes"),
-                "completed_by_id": actor_id,
-                "completed_by_name": actor_name,
-                "completed_at": now,
+                "notes": payload.notes.strip() if payload.notes else meeting.get("notes"),
+                "token_amount": payload.token_amount,
+                "token_notes": payload.token_notes.strip() if payload.token_notes else None,
+                "completed_by_id": None if payload.outcome == "meeting_followup" else actor_id,
+                "completed_by_name": None if payload.outcome == "meeting_followup" else actor_name,
+                "completed_at": None if payload.outcome == "meeting_followup" else now,
                 "updated_at": now,
             }
         },
     )
     updated = await db.meetings.find_one({"id": canonical_id})
 
-    event_type = "meeting.deal_closed" if payload.outcome == "deal_closed" else "meeting.failed"
-    msg = (
-        f"Meeting {canonical_id} completed: Deal Close selected"
+    # Addendum Rule 4: If Admin/another agent marks meeting successful, notify handling Executive to move to Closing Deal
+    if payload.outcome == "deal_closed":
+        enq_doc = await get_enquiry_doc(db, meeting["enquiry_id"])
+        exec_owner = (enq_doc or {}).get("claimed_by") or (enq_doc or {}).get("assigned_to") or meeting.get("scheduled_by_id")
+        if exec_owner and str(exec_owner) != actor_id:
+            await create_in_app_notification(
+                db=db,
+                user_id=str(exec_owner),
+                title=f"Meeting {canonical_id} Successful — Ready for Closing Deal",
+                body=f"{actor_name} logged meeting success & token for {meeting.get('customer_name') or meeting['enquiry_id']}. Move to Closing Deal.",
+                notification_type="meeting_success",
+                entity_type="enquiry",
+                entity_id=meeting["enquiry_id"],
+            )
+
+    event_type = (
+        "meeting.deal_closed"
         if payload.outcome == "deal_closed"
-        else f"Meeting {canonical_id} marked Failed: {payload.reason}"
+        else ("meeting.followup" if payload.outcome == "meeting_followup" else "meeting.failed")
+    )
+    msg = (
+        f"Meeting {canonical_id} marked Successful (Token logged)"
+        if payload.outcome == "deal_closed"
+        else (
+            f"Meeting {canonical_id} in Follow-up: {payload.notes}"
+            if payload.outcome == "meeting_followup"
+            else f"Meeting {canonical_id} marked Failed: {payload.reason}"
+        )
     )
     await log_activity(
         db=db,

@@ -501,6 +501,13 @@ async def complete_visit(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
+    # Addendum Rule 3: Mandatory visit notes when Field Executive marks Visit Completed
+    if actor_role == "field_executive" and not (payload.remarks and len(payload.remarks.strip()) >= 3):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Visit completion notes are mandatory for Field Executives (min 3 characters).",
+        )
+
     updated_doc = await db.visits.find_one_and_update(
         {"_id": doc["_id"]},
         {
@@ -541,6 +548,23 @@ async def complete_visit(
                 entity_id=doc["visit_id"],
             )
 
+    # Addendum Rule 2: Notify assigning Executive on Field Executive outcome (e.g. Need Another Unit / Ready for Meeting)
+    if actor_role == "field_executive":
+        assigner_id = doc.get("created_by")
+        if not assigner_id:
+            enq_doc = await get_enquiry_doc(db, doc["enquiry_id"])
+            assigner_id = (enq_doc or {}).get("claimed_by") or (enq_doc or {}).get("assigned_to")
+        if assigner_id:
+            await create_in_app_notification(
+                db=db,
+                user_id=str(assigner_id),
+                title=f"Visit #{doc['visit_id']} Outcome: {payload.outcome}",
+                body=f"{actor_name} completed visit for {doc.get('customer_name')} ({doc.get('property_society') or doc.get('property_id')}). Notes: {payload.remarks}",
+                notification_type="visit_outcome",
+                entity_type="enquiry",
+                entity_id=doc["enquiry_id"],
+            )
+
     await log_activity(
         db=db,
         event_type="visit.completed",
@@ -551,6 +575,7 @@ async def complete_visit(
         actor_role=actor_role,
         details={"outcome": payload.outcome, "remarks": payload.remarks},
     )
+
     await log_activity(
         db=db,
         event_type="visit.completed",
@@ -703,6 +728,13 @@ async def cancel_visit(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
+    # Addendum Rule 3: Mandatory visit notes when Field Executive marks Visit Completed
+    if actor_role == "field_executive" and not (payload.remarks and len(payload.remarks.strip()) >= 3):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Visit completion notes are mandatory for Field Executives (min 3 characters).",
+        )
+
     updated_doc = await db.visits.find_one_and_update(
         {"_id": doc["_id"]},
         {
@@ -821,6 +853,14 @@ async def close_deal_from_visit(
     visit = await get_visit_doc(db, visit_id)
     if not visit:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+
+    # Addendum Rule 1: Upcoming visit cannot prematurely close into a deal
+    sched_dt = ensure_utc(visit.get("scheduled_at"))
+    if sched_dt and now < sched_dt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot close a deal from an upcoming visit before its scheduled time.",
+        )
 
     enquiry = await get_enquiry_doc(db, visit["enquiry_id"])
     if not enquiry:

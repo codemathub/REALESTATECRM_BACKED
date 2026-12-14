@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
-MeetingStatus = Literal["scheduled", "rescheduled", "deal_closed", "meeting_fail", "cancelled"]
+MeetingStatus = Literal["scheduled", "rescheduled", "meeting_followup", "deal_closed", "meeting_fail", "cancelled"]
 
 
 class MeetingCreate(BaseModel):
@@ -22,9 +22,11 @@ class MeetingRescheduleRequest(BaseModel):
 
 
 class MeetingCompleteRequest(BaseModel):
-    outcome: Literal["deal_closed", "meeting_fail"]
+    outcome: Literal["deal_closed", "meeting_fail", "meeting_followup"]
     reason: Optional[str] = None
     notes: Optional[str] = None
+    token_amount: Optional[float] = Field(None, ge=0)
+    token_notes: Optional[str] = None
 
 
 class MeetingResponse(BaseModel):
@@ -41,6 +43,8 @@ class MeetingResponse(BaseModel):
     notes: Optional[str] = None
     status: str
     outcome_reason: Optional[str] = None
+    token_amount: Optional[float] = None
+    token_notes: Optional[str] = None
     reschedule_reason: Optional[str] = None
     rescheduled_count: int = 0
     scheduled_by_id: str

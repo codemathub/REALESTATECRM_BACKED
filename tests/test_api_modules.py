@@ -281,34 +281,64 @@ def test_e2e_guardrails_and_isolation():
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]  # Field
         assert client.post(f"/api/v1/visits/{visit_id}/complete", json={"outcome": "Interested", "remarks": "Early"}).status_code == 400
 
-        # 6. Guard 4: Meeting blocked while active visit is incomplete (409)
+        # 6. Addendum: Upcoming visit cannot prematurely close into deal (400)
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]  # Exec A
+        assert client.post(f"/api/v1/visits/{visit_id}/close-deal", json={}).status_code == 400
+
+        # 7. Guard 4: Meeting blocked while active visit is incomplete (409)
         assert client.post("/api/v1/meetings", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso}).status_code == 409
 
-        # 7. Reschedule visit succeeds without Request Failed
+        # 8. Reschedule visit succeeds without Request Failed
         new_past_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
         r_resched = client.post(f"/api/v1/visits/{visit_id}/reschedule", json={"new_scheduled_at": new_past_iso, "reason": "Client arrived early"})
         assert r_resched.status_code == 200
 
-        # 8. Complete visit after scheduled_at succeeds -> Meeting now allowed
+        # 9. Addendum: Field Exec completion requires notes (400 without notes), Need Another Unit notifies Exec, Exec schedules OTHER unit
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]
-        assert client.post(f"/api/v1/visits/{visit_id}/complete", json={"outcome": "Ready for Meeting", "remarks": "Liked unit"}).status_code == 200
-        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]
-        assert client.post("/api/v1/meetings", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso}).status_code == 201
+        assert client.post(f"/api/v1/visits/{visit_id}/complete", json={"outcome": "Need Another Unit", "remarks": ""}).status_code == 400
+        assert client.post(f"/api/v1/visits/{visit_id}/complete", json={"outcome": "Need Another Unit", "remarks": "Wants higher floor"}).status_code == 200
+        assert any(n.get("user_id") == "u_exec_a" and "Need Another Unit" in n.get("title", "") for n in fake_db.notifications.docs)
 
-        # 9. Guard 5: Deal finalize blocked when docs missing (400), succeeds when all 6 uploaded
+        # Recursive second visit on OTHER outside property -> allowed, then completed
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]
+        r_visit2 = client.post("/api/v1/visits", json={"enquiry_id": "ENQ00001", "property_id": "OTHER", "scheduled_at": new_past_iso, "visit_mode": "assign", "assigned_to": "u_field", "external_property_source": "Broker Raj", "external_property_details": "3BHK"})
+        assert r_visit2.status_code == 201
+        v2_id = r_visit2.json()["visit_id"]
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]
+        assert client.post(f"/api/v1/visits/{v2_id}/complete", json={"outcome": "Ready for Meeting", "remarks": "Client liked outside unit"}).status_code == 200
+
+        # 10. Addendum: Meeting Follow-up -> Notes + Token -> Admin notifies Exec A
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]
+        r_mtg = client.post("/api/v1/meetings", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso})
+        assert r_mtg.status_code == 201
+        mtg_id = r_mtg.json()["id"]
+        assert client.post(f"/api/v1/meetings/{mtg_id}/complete", json={"outcome": "meeting_followup", "notes": "Discussed rent terms, awaiting spouse approval"}).status_code == 200
+        assert client.post(f"/api/v1/meetings/{mtg_id}/complete", json={"outcome": "deal_closed", "notes": "Agreed"}).status_code == 400  # Missing token
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin marks successful -> notifies Exec A
+        assert client.post(f"/api/v1/meetings/{mtg_id}/complete", json={"outcome": "deal_closed", "notes": "Token finalized", "token_amount": 25000}).status_code == 200
+        assert any(n.get("user_id") == "u_exec_a" and "Closing Deal" in n.get("title", "") for n in fake_db.notifications.docs)
+
+        # 11. Guard 5: Deal finalize blocked when docs missing (400), succeeds when all 6 uploaded
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]
+        assert client.post("/api/v1/deals/DEAL0001/abort-request", json={"reason": "Client backing out"}).status_code == 200
+        assert client.post("/api/v1/deals/DEAL0001/abort-approve", json={"approve": True}).status_code == 403  # Admin only
         assert client.post("/api/v1/deals/DEAL0001/finalize").status_code == 400
         fake_db.deals.docs[0]["doc_checklist"] = {k: True for k in fake_db.deals.docs[0]["doc_checklist"]}
         assert client.post("/api/v1/deals/DEAL0001/finalize").status_code == 200
 
-        # 10. Void deal is Admin-only (Exec gets 403) and reopens ONLY Inventory (NOT Enquiry)
+        # 12. Void deal is Admin-only (Exec gets 403) and reopens ONLY Inventory (NOT Enquiry)
         assert client.post("/api/v1/deals/DEAL0001/void-tenure", json={"void_type": "before_lock_in", "reason": "Tenant backed out", "relog_enquiry": True}).status_code == 403
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin
         r_void = client.post("/api/v1/deals/DEAL0001/void-tenure", json={"void_type": "before_lock_in", "reason": "Tenant backed out", "relog_enquiry": True})
         assert r_void.status_code == 200
         assert fake_db.properties.docs[0]["status"] == "available"
         assert fake_db.enquiries.docs[0]["status"] == "deal_closed"
-        assert len(fake_db.enquiries.docs) == 1  # Did NOT reopen or create new enquiry
+        assert len(fake_db.enquiries.docs) == 1
+
+        # 13. Addendum: Admin External Brokers & 15-Day Policy Task Tracking
+        assert client.get("/api/v1/properties/external-brokers").status_code == 200
+        assert client.post("/api/v1/properties/PROP0001/policy-task", json={"action": "assign", "assigned_to": "u_field", "notes": "Shoot video"}).json()["policy_task_status"] == "PENDING"
+        assert client.post("/api/v1/properties/PROP0001/policy-task", json={"action": "complete", "proof": "Uploaded 3 photos + video"}).json()["policy_task_status"] == "COMPLETED"
     finally:
         app.dependency_overrides.clear()
         v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database = orig_v, orig_m, orig_d, orig_p

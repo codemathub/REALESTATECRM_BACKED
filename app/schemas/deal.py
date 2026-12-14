@@ -67,6 +67,15 @@ class DealVoidTenureRequest(BaseModel):
     relog_enquiry: bool = True
 
 
+class DealAbortRequest(BaseModel):
+    reason: str = Field(..., min_length=3, description="Mandatory abort request reason")
+
+
+class DealAbortDecision(BaseModel):
+    approve: bool = True
+    admin_notes: Optional[str] = None
+
+
 class EnquiryAbortRequest(BaseModel):
     reason: str = Field(..., min_length=2, description="Mandatory abort reason")
     final_remarks: Optional[str] = None
@@ -118,6 +127,8 @@ class DealResponse(BaseModel):
     agreement_start_date: Optional[datetime] = None
     void_reason: Optional[str] = None
     void_type: Optional[str] = None
+    abort_request_status: Optional[str] = None
+    abort_request_reason: Optional[str] = None
     voided_at: Optional[datetime] = None
     responsible_executive_id: str
     responsible_executive_name: str

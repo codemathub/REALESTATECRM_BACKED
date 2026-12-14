@@ -8,6 +8,8 @@ from backend.app.core.database import get_database
 from backend.app.core.datetime_utils import ensure_utc
 from backend.app.core.deps import get_current_user, require_roles
 from backend.app.schemas.deal import (
+    DealAbortDecision,
+    DealAbortRequest,
     DealChecklistUpdateRequest,
     DealListResponse,
     DealResponse,
@@ -64,6 +66,8 @@ def serialize_deal(doc: Dict[str, Any]) -> DealResponse:
         agreement_start_date=ensure_utc(doc["agreement_start_date"]) if doc.get("agreement_start_date") else None,
         void_reason=doc.get("void_reason"),
         void_type=doc.get("void_type"),
+        abort_request_status=doc.get("abort_request_status"),
+        abort_request_reason=doc.get("abort_request_reason"),
         voided_at=ensure_utc(doc["voided_at"]) if doc.get("voided_at") else None,
         responsible_executive_id=doc.get("responsible_executive_id", ""),
         responsible_executive_name=doc.get("responsible_executive_name", "Staff"),
@@ -335,6 +339,101 @@ async def void_deal_tenure(
         details={"deal_id": deal["deal_id"], "void_type": payload.void_type, "reason": payload.reason.strip(), "relogged_enquiry_id": relogged_enquiry_id},
     )
 
+    updated = await db.deals.find_one({"deal_id": deal["deal_id"]})
+    return serialize_deal(updated)
+
+
+@router.post("/{deal_id}/abort-request", response_model=DealResponse)
+async def request_deal_abort(
+    deal_id: str,
+    payload: DealAbortRequest,
+    current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin", "executive"])),
+):
+    """Addendum Rule 5: Executive submits an Abort Request routed to Admin for approval."""
+    db = get_database()
+    deal = await db.deals.find_one({"deal_id": deal_id.upper()})
+    if not deal:
+        raise HTTPException(status_code=404, detail="Deal not found")
+    if deal.get("deal_stage") in ("closed", "aborted", "voided"):
+        raise HTTPException(status_code=400, detail=f"Cannot request abort on a deal in stage '{deal.get('deal_stage')}'.")
+
+    now = datetime.now(timezone.utc)
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+
+    await db.deals.update_one(
+        {"deal_id": deal["deal_id"]},
+        {
+            "$set": {
+                "abort_request_status": "pending",
+                "abort_request_reason": payload.reason.strip(),
+                "abort_requested_by_id": actor_id,
+                "abort_requested_by_name": actor_name,
+                "abort_requested_at": now,
+                "updated_at": now,
+            }
+        },
+    )
+    await broadcast_notification(
+        db=db,
+        target_roles=["super_admin", "admin"],
+        title=f"Abort Request: Deal {deal['deal_id']}",
+        body=f"{actor_name} requested to abort Closing Deal {deal['deal_id']}. Reason: {payload.reason.strip()}",
+        notification_type="deal_abort_request",
+        entity_type="deal",
+        entity_id=deal["deal_id"],
+    )
+    updated = await db.deals.find_one({"deal_id": deal["deal_id"]})
+    return serialize_deal(updated)
+
+
+@router.post("/{deal_id}/abort-approve", response_model=DealResponse)
+async def decide_deal_abort(
+    deal_id: str,
+    payload: DealAbortDecision,
+    current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin"])),
+):
+    """Addendum Rule 5: Only Admin/Super Admin can approve or reject an Abort Request."""
+    db = get_database()
+    deal = await db.deals.find_one({"deal_id": deal_id.upper()})
+    if not deal:
+        raise HTTPException(status_code=404, detail="Deal not found")
+
+    now = datetime.now(timezone.utc)
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"
+
+    if payload.approve:
+        await db.deals.update_one(
+            {"deal_id": deal["deal_id"]},
+            {
+                "$set": {
+                    "deal_stage": "aborted",
+                    "abort_request_status": "approved",
+                    "abort_decided_by": actor_name,
+                    "abort_decided_at": now,
+                    "final_remarks": payload.admin_notes or deal.get("abort_request_reason"),
+                    "updated_at": now,
+                }
+            },
+        )
+        if deal.get("property_id") and deal["property_id"] != "OTHER":
+            await db.properties.update_one(
+                {"property_id": deal["property_id"]},
+                {"$set": {"status": "available", "updated_at": now, "updated_by": actor_id}},
+            )
+    else:
+        await db.deals.update_one(
+            {"deal_id": deal["deal_id"]},
+            {
+                "$set": {
+                    "abort_request_status": "rejected",
+                    "abort_decided_by": actor_name,
+                    "abort_decided_at": now,
+                    "updated_at": now,
+                }
+            },
+        )
     updated = await db.deals.find_one({"deal_id": deal["deal_id"]})
     return serialize_deal(updated)
 

@@ -191,6 +191,87 @@ async def list_properties(
     )
 
 
+@router.get("/external-brokers", summary="Admin list of all External Brokers & Outside Properties")
+async def list_external_brokers(
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    """Addendum Rule 7: View & manage all External Brokers and Outside Properties across visits/inventory."""
+    db = get_database()
+    outside_visits = await db.visits.find({"property_id": "OTHER"}).sort("created_at", -1).to_list(length=200)
+    other_props = await db.properties.find({"generated_via": "Other"}).sort("created_at", -1).to_list(length=200)
+    items = []
+    for v in outside_visits:
+        items.append({
+            "source_type": "visit_outside_property",
+            "visit_id": v.get("visit_id"),
+            "label": v.get("external_property_label") or "Outside Property",
+            "source_name": v.get("external_property_source"),
+            "external_id": v.get("external_property_id"),
+            "details": v.get("external_property_details"),
+            "customer_name": v.get("customer_name"),
+            "created_at": ensure_utc(v.get("created_at")),
+        })
+    for p in other_props:
+        other_info = p.get("generated_via_other") or {}
+        items.append({
+            "source_type": "inventory_other_broker",
+            "property_id": p.get("property_id"),
+            "label": f"{p.get('society_name', '')} {p.get('unit_number', '')}".strip(),
+            "source_name": other_info.get("name"),
+            "phone": other_info.get("phone"),
+            "details": other_info.get("details"),
+            "created_at": ensure_utc(p.get("created_at")),
+        })
+    return {"items": items, "total": len(items)}
+
+
+@router.post("/{property_id}/policy-task", summary="Admin assign or complete 15-Day Policy task")
+async def manage_policy_task(
+    property_id: str,
+    payload: dict,
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive", "field_executive"])),
+):
+    """Addendum Rule 8: Assign and track 15-Day Policy task completion (PENDING -> COMPLETED)."""
+    db = get_database()
+    prop = await get_property_doc(db, property_id)
+    if not prop:
+        raise HTTPException(status_code=404, detail=f"Property '{property_id}' not found")
+    role = current_user.get("role", "executive")
+    now = datetime.now(timezone.utc)
+    action = payload.get("action", "assign")
+    if action == "assign":
+        if role not in ("super_admin", "admin"):
+            raise HTTPException(status_code=403, detail="Only Admin can assign 15-Day Policy tasks")
+        await db.properties.update_one(
+            {"property_id": prop["property_id"]},
+            {"$set": {
+                "policy_task_status": "PENDING",
+                "policy_task_assigned_to": payload.get("assigned_to"),
+                "policy_task_notes": payload.get("notes"),
+                "policy_task_assigned_at": now,
+                "updated_at": now,
+            }},
+        )
+    else:
+        await db.properties.update_one(
+            {"property_id": prop["property_id"]},
+            {"$set": {
+                "policy_task_status": "COMPLETED",
+                "policy_task_proof": payload.get("proof") or "Photo/Video/Listing verified",
+                "policy_task_completed_by": current_user.get("full_name") or current_user.get("email"),
+                "policy_task_completed_at": now,
+                "updated_at": now,
+            }},
+        )
+    updated = await db.properties.find_one({"property_id": prop["property_id"]})
+    return {
+        "property_id": prop["property_id"],
+        "policy_task_status": updated.get("policy_task_status"),
+        "policy_task_assigned_to": updated.get("policy_task_assigned_to"),
+        "policy_task_completed_at": ensure_utc(updated.get("policy_task_completed_at")),
+    }
+
+
 @router.post("", response_model=PropertyResponse, status_code=status.HTTP_201_CREATED)
 async def create_property(
     prop_in: PropertyCreate,
