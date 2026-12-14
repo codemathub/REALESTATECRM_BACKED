@@ -24,6 +24,7 @@ class VisitComplete(BaseModel):
 class VisitReschedule(BaseModel):
     new_scheduled_at: datetime = Field(..., description="Updated scheduled date and time")
     reason: str = Field(..., min_length=3, max_length=500, description="Mandatory reason for rescheduling")
+    did_not_happen: bool = Field(False, description="True if visit did not happen / no-show / cancelled on-site")
 
 
 class VisitCancel(BaseModel):

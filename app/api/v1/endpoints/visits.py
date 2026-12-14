@@ -509,7 +509,7 @@ async def complete_visit(
         )
 
     updated_doc = await db.visits.find_one_and_update(
-        {"_id": doc["_id"]},
+        {"_id": doc["_id"], "status": {"$ne": "completed"}},
         {
             "$set": {
                 "status": "completed",
@@ -521,6 +521,8 @@ async def complete_visit(
         },
         return_document=ReturnDocument.AFTER,
     )
+    if not updated_doc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Visit is already completed")
 
     # Dual Deal Sync: Only Admin/Executive (NEVER field_executive) can trigger deal closure from visit
     outcome_str = (payload.outcome or "").lower()
@@ -671,18 +673,22 @@ async def reschedule_visit(
 
     new_sched_utc = payload.new_scheduled_at.replace(tzinfo=timezone.utc) if payload.new_scheduled_at.tzinfo is None else payload.new_scheduled_at.astimezone(timezone.utc)
 
+    reason_label = f"[Did Not Happen] {payload.reason}" if getattr(payload, "did_not_happen", False) else payload.reason
     updated_doc = await db.visits.find_one_and_update(
-        {"_id": doc["_id"]},
+        {"_id": doc["_id"], "status": {"$ne": "completed"}},
         {
             "$set": {
                 "scheduled_at": new_sched_utc,
-                "reschedule_reason": payload.reason,
+                "reschedule_reason": reason_label,
+                "did_not_happen": bool(getattr(payload, "did_not_happen", False)),
                 "status": "rescheduled",
                 "updated_at": now,
             }
         },
         return_document=ReturnDocument.AFTER,
     )
+    if not updated_doc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cannot reschedule a completed visit")
 
     await db.activity_events.insert_one({
         "event_type": "visit.rescheduled",

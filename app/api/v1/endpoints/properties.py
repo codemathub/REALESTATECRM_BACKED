@@ -114,7 +114,7 @@ async def list_properties(
     sort_by: str = Query("newest", pattern="^(newest|oldest|price_asc|price_desc|recently_updated)$"),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     """PRD REQ-PROP-02: Server-side search, filtering, and pagination of company property inventory."""
     db = get_database()

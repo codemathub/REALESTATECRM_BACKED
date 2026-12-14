@@ -136,6 +136,8 @@ async def update_deal_checklist(
     deal = await db.deals.find_one({"deal_id": deal_id.upper()})
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
+    if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
 
     now = datetime.now(timezone.utc)
     update_fields: Dict[str, Any] = {"updated_at": now}
@@ -191,9 +193,14 @@ async def finalize_deal(
     deal = await db.deals.find_one({"deal_id": deal_id.upper()})
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
+    if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
 
     if deal.get("deal_stage") == "closed":
         return serialize_deal(deal)
+
+    if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can finalize this deal")
 
     # Guard 5: Strictly block moving to Closed Deal unless 100% of required docs are uploaded/verified
     req_docs = [
@@ -213,16 +220,18 @@ async def finalize_deal(
         )
 
     now = datetime.now(timezone.utc)
-    await db.deals.update_one(
-        {"deal_id": deal["deal_id"]},
+    updated = await db.deals.find_one_and_update(
+        {"deal_id": deal["deal_id"], "deal_stage": "closing"},
         {"$set": {"deal_stage": "closed", "finalized_at": now, "updated_at": now}},
+        return_document=True,
     )
+    if not updated:
+        raise HTTPException(status_code=409, detail="Deal already finalized or stage changed concurrently")
     await db.enquiries.update_one(
         {"enquiry_id": deal["enquiry_id"]},
         {"$set": {"status": "deal_closed", "closed_at": now, "updated_at": now}},
     )
 
-    updated = await db.deals.find_one({"deal_id": deal["deal_id"]})
     actor_id = str(current_user["_id"])
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
@@ -281,6 +290,8 @@ async def void_deal_tenure(
     deal = await db.deals.find_one({"deal_id": deal_id.upper()})
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
+    if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
 
     now = datetime.now(timezone.utc)
     actor_id = str(current_user["_id"])
@@ -354,6 +365,8 @@ async def request_deal_abort(
     deal = await db.deals.find_one({"deal_id": deal_id.upper()})
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
+    if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
     if deal.get("deal_stage") in ("closed", "aborted", "voided"):
         raise HTTPException(status_code=400, detail=f"Cannot request abort on a deal in stage '{deal.get('deal_stage')}'.")
 
@@ -398,6 +411,8 @@ async def decide_deal_abort(
     deal = await db.deals.find_one({"deal_id": deal_id.upper()})
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
+    if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
 
     now = datetime.now(timezone.utc)
     actor_id = str(current_user["_id"])
@@ -447,6 +462,8 @@ async def delete_deal(
     deal = await db.deals.find_one({"deal_id": deal_id.upper()})
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
+    if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
 
     await db.deals.delete_one({"deal_id": deal["deal_id"]})
     actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"

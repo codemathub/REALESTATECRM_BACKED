@@ -162,6 +162,8 @@ async def get_audit_logs(
     search: Optional[str] = None,
     event_type: Optional[str] = None,
     entity_type: Optional[str] = None,
+    entity_id: Optional[str] = None,
+    actor_id: Optional[str] = None,
     category: Optional[str] = None,
     limit: int = Query(default=100, ge=1, le=500),
     skip: int = Query(default=0, ge=0),
@@ -176,6 +178,12 @@ async def get_audit_logs(
             query["entity_type"] = "enquiry"
         elif cat == "properties":
             query["entity_type"] = "property"
+        elif cat == "visits":
+            query["entity_type"] = "visit"
+        elif cat == "meetings":
+            query["entity_type"] = "meeting"
+        elif cat == "performance":
+            query["event_type"] = {"$regex": r"^(deal\.|meeting\.|visit\.completed|enquiry\.created)"}
         elif cat == "users":
             query["actor_role"] = {"$in": ["executive", "field_executive"]}
         elif cat == "admin":
@@ -195,6 +203,10 @@ async def get_audit_logs(
 
     if entity_type:
         query["entity_type"] = entity_type
+    if entity_id:
+        query["entity_id"] = entity_id
+    if actor_id:
+        query["actor_id"] = actor_id
 
     if search and search.strip():
         s = re.escape(search.strip())

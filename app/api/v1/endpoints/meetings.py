@@ -260,6 +260,18 @@ async def reschedule_meeting(
     )
     updated = await db.meetings.find_one({"id": canonical_id})
 
+    # Final Patch Rule 3: Notify Executive when Field Executive reschedules an assigned meeting
+    if actor_role == "field_executive" and meeting.get("scheduled_by_id") and str(meeting.get("scheduled_by_id")) != actor_id:
+        await create_in_app_notification(
+            db=db,
+            user_id=str(meeting["scheduled_by_id"]),
+            title=f"Meeting {canonical_id} Rescheduled by {actor_name}",
+            body=f"Reason: {payload.reason.strip()}",
+            notification_type="meeting_rescheduled",
+            entity_type="enquiry",
+            entity_id=meeting["enquiry_id"],
+        )
+
     msg = f"Meeting {canonical_id} rescheduled: {payload.reason.strip()}"
     await log_activity(
         db=db,
@@ -318,8 +330,8 @@ async def complete_meeting(
         raise HTTPException(status_code=400, detail="Token details (amount or token notes) are required when marking a meeting successful.")
 
     now = datetime.now(timezone.utc)
-    await db.meetings.update_one(
-        {"id": canonical_id},
+    updated = await db.meetings.find_one_and_update(
+        {"id": canonical_id, "status": {"$nin": ["deal_closed", "meeting_fail", "cancelled"]}},
         {
             "$set": {
                 "status": payload.outcome,
@@ -333,8 +345,10 @@ async def complete_meeting(
                 "updated_at": now,
             }
         },
+        return_document=True,
     )
-    updated = await db.meetings.find_one({"id": canonical_id})
+    if not updated:
+        raise HTTPException(status_code=409, detail="Meeting state already transitioned (concurrent action blocked)")
 
     # Addendum Rule 4: If Admin/another agent marks meeting successful, notify handling Executive to move to Closing Deal
     if payload.outcome == "deal_closed":
@@ -386,6 +400,38 @@ async def complete_meeting(
         details={"meeting_id": meeting_id, "enquiry_id": meeting["enquiry_id"], "outcome": payload.outcome, "reason": payload.reason, "message": msg},
     )
     return _serialize_meeting(updated)
+
+
+@router.get("/{meeting_id}/timeline", summary="Meeting activity timeline with actor names")
+async def get_meeting_timeline(
+    meeting_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    db = get_database()
+    meeting = await _get_meeting_doc(db, meeting_id)
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    canonical_id = meeting["id"]
+    logs = await db.activity_logs.find({
+        "$or": [
+            {"entity_type": "meeting", "entity_id": canonical_id},
+            {"details.meeting_id": canonical_id},
+        ]
+    }).sort("created_at", -1).to_list(length=200)
+    return {
+        "meeting_id": canonical_id,
+        "items": [
+            {
+                "event_type": l.get("event_type"),
+                "actor_name": l.get("actor_name") or "Staff",
+                "actor_role": l.get("actor_role") or "",
+                "message": (l.get("details") or {}).get("message") or l.get("event_type"),
+                "details": l.get("details") or {},
+                "created_at": ensure_utc(l.get("created_at")),
+            }
+            for l in logs
+        ],
+    }
 
 
 @router.delete("/{meeting_id}", status_code=status.HTTP_200_OK)
