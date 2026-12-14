@@ -166,6 +166,11 @@ async def create_visit(
     visit_id = await generate_visit_id(db)
 
     scheduled_utc = payload.scheduled_at.replace(tzinfo=timezone.utc) if payload.scheduled_at.tzinfo is None else payload.scheduled_at.astimezone(timezone.utc)
+    if scheduled_utc < now - timedelta(minutes=2):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot schedule a visit in the past. Please choose a current or future date/time.",
+        )
 
     prop_id_val = "OTHER" if is_other_prop else prop["property_id"]
     prop_soc_val = (payload.external_property_label or "Other / External Property") if is_other_prop else prop.get("society_name", "")
@@ -673,6 +678,11 @@ async def reschedule_visit(
     actor_role = current_user.get("role", "executive")
 
     new_sched_utc = payload.new_scheduled_at.replace(tzinfo=timezone.utc) if payload.new_scheduled_at.tzinfo is None else payload.new_scheduled_at.astimezone(timezone.utc)
+    if new_sched_utc < now - timedelta(minutes=2):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot reschedule a visit to a past date/time.",
+        )
 
     reason_label = f"[Did Not Happen] {payload.reason}" if getattr(payload, "did_not_happen", False) else payload.reason
     updated_doc = await db.visits.find_one_and_update(

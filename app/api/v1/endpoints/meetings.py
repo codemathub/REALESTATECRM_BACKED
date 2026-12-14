@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -153,6 +153,12 @@ async def schedule_meeting(
         )
 
     now = datetime.now(timezone.utc)
+    sched_utc = ensure_utc(payload.scheduled_at)
+    if sched_utc < now - timedelta(minutes=2):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot schedule a meeting in the past. Please choose a current or future date/time.",
+        )
     meeting_id = await generate_meeting_id(db)
     prop_label = (
         payload.location or "Outside / Broker Property"
@@ -272,6 +278,12 @@ async def reschedule_meeting(
             raise HTTPException(status_code=403, detail="Only the executive handling this enquiry/meeting or Admin can reschedule it")
 
     now = datetime.now(timezone.utc)
+    new_sched_utc = ensure_utc(payload.scheduled_at)
+    if new_sched_utc < now - timedelta(minutes=2):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot reschedule a meeting to a past date/time.",
+        )
     new_count = int(meeting.get("rescheduled_count", 0)) + 1
     await db.meetings.update_one(
         {"id": canonical_id},

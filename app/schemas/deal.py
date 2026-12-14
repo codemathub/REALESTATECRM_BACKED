@@ -1,6 +1,7 @@
 from datetime import datetime
 from typing import Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from backend.app.services.property_service import validate_real_mobile
 
 
 class TokenChecklist(BaseModel):
@@ -43,6 +44,13 @@ class DealCloseRequest(BaseModel):
     visit_id: Optional[str] = Field(None, description="Linked visit ID if closed from visit")
     meeting_id: Optional[str] = Field(None, description="Linked meeting ID if closed from meeting")
 
+    @field_validator("first_party_phone", "second_party_phone")
+    @classmethod
+    def validate_party_phones(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not v.strip():
+            return None
+        return validate_real_mobile(v, field_name="Agreement party mobile number")
+
 
 class DealChecklistUpdateRequest(BaseModel):
     token_checklist: Optional[TokenChecklist] = None
@@ -59,6 +67,13 @@ class DealChecklistUpdateRequest(BaseModel):
     lock_in_months: Optional[int] = Field(None, ge=0)
     agreement_start_date: Optional[datetime] = None
     final_remarks: Optional[str] = None
+
+    @field_validator("first_party_phone", "second_party_phone")
+    @classmethod
+    def validate_opt_party_phones(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not v.strip():
+            return None
+        return validate_real_mobile(v, field_name="Agreement party mobile number")
 
 
 class DealVoidTenureRequest(BaseModel):

@@ -270,8 +270,10 @@ def test_e2e_guardrails_and_isolation():
         future_iso = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
         assert client.post("/api/v1/visits", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso}).status_code == 403
 
-        # 4. Exec A schedules visit -> Duplicate visit blocked (409)
+        # 4. Exec A schedules visit -> Past visit blocked (400), Duplicate visit blocked (409)
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]  # Exec A
+        new_past_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        assert client.post("/api/v1/visits", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": new_past_iso}).status_code == 400
         r_visit = client.post("/api/v1/visits", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso, "visit_mode": "assign", "assigned_to": "u_field"})
         assert r_visit.status_code == 201
         visit_id = r_visit.json()["visit_id"]
@@ -288,10 +290,12 @@ def test_e2e_guardrails_and_isolation():
         # 7. Guard 4: Meeting blocked while active visit is incomplete (409)
         assert client.post("/api/v1/meetings", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso}).status_code == 409
 
-        # 8. Reschedule visit succeeds without Request Failed
-        new_past_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
-        r_resched = client.post(f"/api/v1/visits/{visit_id}/reschedule", json={"new_scheduled_at": new_past_iso, "reason": "Client arrived early"})
+        # 8. Reschedule visit succeeds for future date, blocks past date (400), then simulate scheduled time elapsed
+        assert client.post(f"/api/v1/visits/{visit_id}/reschedule", json={"new_scheduled_at": new_past_iso, "reason": "Past test"}).status_code == 400
+        later_iso = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat()
+        r_resched = client.post(f"/api/v1/visits/{visit_id}/reschedule", json={"new_scheduled_at": later_iso, "reason": "Client shifted time"})
         assert r_resched.status_code == 200
+        fake_db.visits.docs[0]["scheduled_at"] = datetime.now(timezone.utc) - timedelta(minutes=10)
 
         # 9. Addendum: Field Exec completion requires notes (400 without notes), Need Another Unit notifies Exec, Exec schedules OTHER unit
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]
@@ -301,30 +305,35 @@ def test_e2e_guardrails_and_isolation():
 
         # Recursive second visit on OTHER outside property -> allowed, then completed
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]
-        r_visit2 = client.post("/api/v1/visits", json={"enquiry_id": "ENQ00001", "property_id": "OTHER", "scheduled_at": new_past_iso, "visit_mode": "assign", "assigned_to": "u_field", "external_property_source": "Broker Raj", "external_property_details": "3BHK"})
+        r_visit2 = client.post("/api/v1/visits", json={"enquiry_id": "ENQ00001", "property_id": "OTHER", "scheduled_at": future_iso, "visit_mode": "assign", "assigned_to": "u_field", "external_property_source": "Broker Raj", "external_property_details": "3BHK"})
         assert r_visit2.status_code == 201
         v2_id = r_visit2.json()["visit_id"]
+        fake_db.visits.docs[1]["scheduled_at"] = datetime.now(timezone.utc) - timedelta(minutes=10)
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]
         assert client.post(f"/api/v1/visits/{v2_id}/complete", json={"outcome": "Ready for Meeting", "remarks": "Client liked outside unit"}).status_code == 200
 
-        # 10. Addendum: Meeting Time Guard + Reschedule + Follow-up -> Notes + Token -> Admin notifies Exec A
+        # 10. Addendum: Meeting Time Guard + Past Reject + Reschedule + Follow-up -> Notes + Token -> Admin notifies Exec A
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]
+        assert client.post("/api/v1/meetings", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": new_past_iso}).status_code == 400
         r_mtg = client.post("/api/v1/meetings", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso})
         assert r_mtg.status_code == 201
         mtg_id = r_mtg.json()["id"]
         assert any(n.get("user_id") == "u_exec_a" and "Scheduled" in n.get("title", "") for n in fake_db.notifications.docs)
         # Cannot complete meeting before scheduled_at (400)
         assert client.post(f"/api/v1/meetings/{mtg_id}/complete", json={"outcome": "meeting_followup", "notes": "Too early"}).status_code == 400
-        # Executive reschedules meeting time -> succeeds
-        assert client.post(f"/api/v1/meetings/{mtg_id}/reschedule", json={"scheduled_at": new_past_iso, "reason": "Client arrived early"}).status_code == 200
+        # Executive reschedules meeting time -> past blocked (400), future succeeds (200), then simulate time elapsed
+        assert client.post(f"/api/v1/meetings/{mtg_id}/reschedule", json={"scheduled_at": new_past_iso, "reason": "Past test"}).status_code == 400
+        assert client.post(f"/api/v1/meetings/{mtg_id}/reschedule", json={"scheduled_at": later_iso, "reason": "Client shifted time"}).status_code == 200
+        fake_db.meetings.docs[0]["scheduled_at"] = datetime.now(timezone.utc) - timedelta(minutes=10)
         assert client.post(f"/api/v1/meetings/{mtg_id}/complete", json={"outcome": "meeting_followup", "notes": "Discussed rent terms, awaiting spouse approval"}).status_code == 200
         assert client.post(f"/api/v1/meetings/{mtg_id}/complete", json={"outcome": "deal_closed", "notes": "Agreed"}).status_code == 400  # Missing token
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin marks successful -> notifies Exec A
         assert client.post(f"/api/v1/meetings/{mtg_id}/complete", json={"outcome": "deal_closed", "notes": "Token finalized", "token_amount": 25000}).status_code == 200
         assert any(n.get("user_id") == "u_exec_a" and "Closing Deal" in n.get("title", "") for n in fake_db.notifications.docs)
 
-        # 11. Guard 5: Deal finalize blocked when docs missing (400), succeeds when all 6 uploaded + notifies Field Exec
+        # 11. Guard 5: Bad phone on deal rejected (422), Deal finalize blocked when docs missing (400), succeeds when all 6 uploaded + notifies Field Exec
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]
+        assert client.patch("/api/v1/deals/DEAL0001/checklist", json={"first_party_phone": "abc123"}).status_code == 422
         assert client.post("/api/v1/deals/DEAL0001/abort-request", json={"reason": "Client backing out"}).status_code == 200
         assert client.post("/api/v1/deals/DEAL0001/abort-approve", json={"approve": True}).status_code == 403  # Admin only
         assert client.post("/api/v1/deals/DEAL0001/finalize").status_code == 400
