@@ -15,7 +15,7 @@ from backend.app.schemas.deal import (
     DealResponse,
     DealVoidTenureRequest,
 )
-from backend.app.services.notification_service import broadcast_notification
+from backend.app.services.notification_service import broadcast_notification, create_in_app_notification
 from backend.app.services.property_service import log_activity
 from backend.app.services.sequence_service import generate_enquiry_id
 
@@ -311,6 +311,26 @@ async def finalize_deal(
         entity_type="deal",
         entity_id=deal["deal_id"],
     )
+
+    # Notify Field Executive(s) who handled visits for this enquiry/property
+    visit_query = {"enquiry_id": deal["enquiry_id"]}
+    if deal.get("property_id") and deal["property_id"] != "OTHER":
+        visit_query["property_id"] = deal["property_id"]
+    related_visits = await db.visits.find(visit_query).to_list(length=50)
+    notified_field_ids = set()
+    for v in related_visits:
+        for fid in [v.get("assigned_to"), v.get("completed_by"), v.get("claimed_by")]:
+            if fid and str(fid) != actor_id and str(fid) not in notified_field_ids:
+                notified_field_ids.add(str(fid))
+                await create_in_app_notification(
+                    db=db,
+                    user_id=str(fid),
+                    title=f"Deal Closed on Your Visit ({deal['deal_id']})",
+                    body=f"Deal for {deal.get('customer_name') or deal['enquiry_id']} on {deal.get('property_society') or deal['property_id']} has been closed!",
+                    notification_type="deal_closed",
+                    entity_type="deal",
+                    entity_id=deal["deal_id"],
+                )
     return serialize_deal(updated)
 
 

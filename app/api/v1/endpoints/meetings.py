@@ -367,6 +367,13 @@ async def complete_meeting(
         raise HTTPException(status_code=400, detail="Token details (amount or token notes) are required when marking a meeting successful.")
 
     now = datetime.now(timezone.utc)
+    sched_at = ensure_utc(meeting.get("scheduled_at")) if meeting.get("scheduled_at") else None
+    if sched_at and now < sched_at:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot complete a meeting before its scheduled time. Please wait until the scheduled time or reschedule.",
+        )
+
     updated = await db.meetings.find_one_and_update(
         {"id": canonical_id, "status": {"$nin": ["deal_closed", "meeting_fail", "cancelled"]}},
         {

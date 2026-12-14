@@ -21,6 +21,7 @@ from backend.app.services.property_service import (
     normalize_phone,
     log_activity,
 )
+from backend.app.services.notification_service import create_in_app_notification, broadcast_notification
 
 router = APIRouter()
 
@@ -237,6 +238,8 @@ async def manage_policy_task(
     if not prop:
         raise HTTPException(status_code=404, detail=f"Property '{property_id}' not found")
     role = current_user.get("role", "executive")
+    if role == "executive":
+        raise HTTPException(status_code=403, detail="Executives cannot manage 15-Day Policy tasks (Admin only)")
     now = datetime.now(timezone.utc)
     action = payload.get("action", "assign")
     if action == "assign":
@@ -758,13 +761,143 @@ async def unarchive_property(
     return property_doc_to_response(updated_doc)
 
 
+@router.post("/{property_id}/verification-media", response_model=PropertyResponse, summary="Upload verification photos/video proof")
+async def upload_verification_media(
+    property_id: str,
+    payload: dict,
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
+):
+    db = get_database()
+    existing = await get_property_doc(db, property_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Property '{property_id}' not found.")
+
+    photos = [str(p).strip() for p in (payload.get("photos") or []) if str(p).strip()]
+    video_url = str(payload.get("video_url") or "").strip()
+    if not photos and not video_url:
+        raise HTTPException(status_code=400, detail="Please upload at least one verification photo or video proof.")
+
+    now = datetime.now(timezone.utc)
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "executive")
+
+    merged_images = list(dict.fromkeys([*(existing.get("property_images") or []), *photos]))
+    merged_media = list(existing.get("verification_media") or [])
+    for p in photos:
+        merged_media.append({"type": "photo", "url": p, "uploaded_by": actor_name, "uploaded_at": now.isoformat()})
+    if video_url:
+        merged_media.append({"type": "video", "url": video_url, "uploaded_by": actor_name, "uploaded_at": now.isoformat()})
+
+    checklist = dict(existing.get("verification_checklist") or {})
+    if photos:
+        checklist["photos_collected"] = {"checked": True, "by_name": actor_name, "at": now.isoformat()}
+    if video_url:
+        checklist["video_collected"] = {"checked": True, "by_name": actor_name, "at": now.isoformat()}
+
+    set_fields: dict = {
+        "property_images": merged_images,
+        "verification_media": merged_media,
+        "verification_checklist": checklist,
+        "updated_at": now,
+        "updated_by": actor_id,
+    }
+    if video_url:
+        set_fields["live_video_recorded"] = True
+        set_fields["live_video_url"] = video_url
+
+    await db.properties.update_one({"property_id": existing["property_id"]}, {"$set": set_fields})
+    updated = await db.properties.find_one({"property_id": existing["property_id"]})
+
+    await log_activity(
+        db=db,
+        event_type="property.verification_media_uploaded",
+        entity_type="property",
+        entity_id=existing["property_id"],
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={
+            "photos_added": len(photos),
+            "video_added": bool(video_url),
+            "message": f"Uploaded {len(photos)} verification photo(s)" + (" + live video" if video_url else ""),
+        },
+    )
+    return property_doc_to_response(updated)
+
+
+@router.post("/{property_id}/revert-verification", response_model=PropertyResponse, summary="Admin reverts property verification")
+async def revert_property_verification(
+    property_id: str,
+    payload: dict = {},
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    existing = await get_property_doc(db, property_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Property '{property_id}' not found.")
+
+    reason = str(payload.get("reason") or "").strip()
+    if len(reason) < 3:
+        raise HTTPException(status_code=400, detail="Please enter a reason to revert verification.")
+
+    now = datetime.now(timezone.utc)
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"
+    prev_verifier_id = existing.get("verified_by")
+
+    checklist = dict(existing.get("verification_checklist") or {})
+    for k in list(checklist.keys()):
+        if isinstance(checklist[k], dict):
+            checklist[k] = {**checklist[k], "checked": False, "reverted_by": actor_name, "reverted_at": now.isoformat()}
+
+    await db.properties.update_one(
+        {"property_id": existing["property_id"]},
+        {
+            "$set": {
+                "is_verified": False,
+                "verified_by": None,
+                "verified_by_name": None,
+                "verified_at": None,
+                "verification_checklist": checklist,
+                "verification_revert_reason": reason,
+                "updated_at": now,
+                "updated_by": actor_id,
+            }
+        },
+    )
+    updated = await db.properties.find_one({"property_id": existing["property_id"]})
+
+    await log_activity(
+        db=db,
+        event_type="property.verification_reverted",
+        entity_type="property",
+        entity_id=existing["property_id"],
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=current_user.get("role", "admin"),
+        details={"reason": reason, "message": f"Verification reverted by {actor_name}: {reason}"},
+    )
+    if prev_verifier_id and str(prev_verifier_id) != actor_id:
+        await create_in_app_notification(
+            db=db,
+            user_id=str(prev_verifier_id),
+            title=f"Verification Reverted: {existing['property_id']}",
+            body=f"{actor_name} reverted verification on {existing.get('society_name') or existing['property_id']}. Reason: {reason}",
+            notification_type="verification_reverted",
+            entity_type="property",
+            entity_id=existing["property_id"],
+        )
+    return property_doc_to_response(updated)
+
+
 @router.post("/{property_id}/verify-checklist", response_model=PropertyResponse)
 async def update_verification_checklist(
     property_id: str,
     payload: dict,
     current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
-    """Admin, Super Admin, or Executive updates 3-item Verification Checklist (Photos, Live Video, Posted)."""
+    """Admin, Super Admin, or Executive updates Verification Checklist (requires uploaded media proof)."""
     db = get_database()
     existing = await db.properties.find_one({"property_id": property_id.upper()})
     if not existing:
@@ -772,9 +905,22 @@ async def update_verification_checklist(
 
     now = datetime.now(timezone.utc)
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "executive")
+    has_uploaded_media = bool((existing.get("property_images") or []) or (existing.get("verification_media") or []))
+
+    if payload.get("photos_collected") is True and not has_uploaded_media:
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload at least one verification photo before marking Photos Collected / Verified.",
+        )
+
     checklist = dict(existing.get("verification_checklist") or {})
-    all_keys = ["photos_collected", "video_collected", "posted_listed"]
-    required_keys = ["photos_collected", "video_collected", "posted_listed"] if existing.get("policy_plan") == "15_days" else ["photos_collected", "video_collected"]
+    all_keys = ["photos_collected", "video_collected"] if actor_role == "executive" else ["photos_collected", "video_collected", "posted_listed"]
+    required_keys = (
+        ["photos_collected", "video_collected", "posted_listed"]
+        if (existing.get("policy_plan") == "15_days" and actor_role != "executive")
+        else ["photos_collected", "video_collected"]
+    )
     changed = []
     for k in all_keys:
         if k in payload:
@@ -787,6 +933,12 @@ async def update_verification_checklist(
             changed.append(f"{k}={'Yes' if checked else 'No'}")
 
     all_done = all(bool((checklist.get(k) or {}).get("checked")) for k in required_keys)
+    if all_done and not has_uploaded_media:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot complete verification without uploaded verification photos/media.",
+        )
+
     set_fields: dict = {
         "verification_checklist": checklist,
         "updated_at": now,
@@ -803,14 +955,29 @@ async def update_verification_checklist(
 
     await log_activity(
         db=db,
-        event_type="property.verified",
+        event_type="property.verified" if all_done else "property.verification_updated",
         entity_type="property",
         entity_id=existing["property_id"],
         actor_id=str(current_user["_id"]),
         actor_name=actor_name,
-        actor_role=current_user.get("role", ""),
-        details={"checklist_updates": changed, "is_verified": all_done, "message": f"Verification checklist updated ({', '.join(changed)})"},
+        actor_role=actor_role,
+        details={
+            "checklist_updates": changed,
+            "is_verified": all_done,
+            "media_count": len(existing.get("property_images") or []) + len(existing.get("verification_media") or []),
+            "message": f"Verification updated by {actor_name} ({', '.join(changed)})",
+        },
     )
+    if all_done and actor_role == "executive":
+        await broadcast_notification(
+            db=db,
+            target_roles=["super_admin", "admin"],
+            title=f"Property {existing['property_id']} Verified by {actor_name}",
+            body=f"{actor_name} uploaded proof & verified {existing.get('society_name') or existing['property_id']}.",
+            notification_type="property_verified",
+            entity_type="property",
+            entity_id=existing["property_id"],
+        )
     return property_doc_to_response(updated)
 
 
