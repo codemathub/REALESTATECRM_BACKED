@@ -12,6 +12,8 @@ class MeetingCreate(BaseModel):
     location: Optional[str] = None
     notes: Optional[str] = None
     visit_id: Optional[str] = None
+    responsible_user_id: Optional[str] = None
+    responsible_user_name: Optional[str] = None
 
 
 class MeetingRescheduleRequest(BaseModel):
@@ -43,6 +45,8 @@ class MeetingResponse(BaseModel):
     rescheduled_count: int = 0
     scheduled_by_id: str
     scheduled_by_name: str
+    responsible_user_id: Optional[str] = None
+    responsible_user_name: Optional[str] = None
     completed_by_id: Optional[str] = None
     completed_by_name: Optional[str] = None
     completed_at: Optional[datetime] = None

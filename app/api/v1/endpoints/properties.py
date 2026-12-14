@@ -120,11 +120,11 @@ async def list_properties(
     db = get_database()
     query: dict = {}
 
-    # Handle status & archive filter
+    # Handle status & archive filter (hide rented/sold/closed/archived from active pool by default)
     if status:
         query["status"] = status
     elif not include_archived:
-        query["status"] = {"$ne": "archived"}
+        query["status"] = {"$nin": ["archived", "rented", "sold", "closed"]}
 
     # Exact or category filters
     if transaction_type:

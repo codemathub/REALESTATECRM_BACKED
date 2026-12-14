@@ -87,6 +87,8 @@ async def list_deals(
         return DealListResponse(items=[], total=0, page=page, limit=limit, pages=1)
 
     query: Dict[str, Any] = {}
+    if role == "executive":
+        query["responsible_executive_id"] = str(current_user["_id"])
     if stage:
         if stage == "closed":
             # Include legacy deals without deal_stage field
@@ -189,6 +191,23 @@ async def finalize_deal(
     if deal.get("deal_stage") == "closed":
         return serialize_deal(deal)
 
+    # Guard 5: Strictly block moving to Closed Deal unless 100% of required docs are uploaded/verified
+    req_docs = [
+        "aadhaar_first_party",
+        "aadhaar_second_party",
+        "pan_or_id",
+        "rent_agreement_signed",
+        "police_verification",
+        "society_noc_move_in",
+    ]
+    doc_check = deal.get("doc_checklist") or {}
+    missing_docs = [k for k in req_docs if not doc_check.get(k)]
+    if missing_docs:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"All 6 required documents must be uploaded/verified before closing this deal. Missing: {', '.join(missing_docs)}",
+        )
+
     now = datetime.now(timezone.utc)
     await db.deals.update_one(
         {"deal_id": deal["deal_id"]},
@@ -252,7 +271,7 @@ async def finalize_deal(
 async def void_deal_tenure(
     deal_id: str,
     payload: DealVoidTenureRequest,
-    current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin", "executive"])),
+    current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin"])),
 ):
     db = get_database()
     deal = await db.deals.find_one({"deal_id": deal_id.upper()})
@@ -302,37 +321,8 @@ async def void_deal_tenure(
             details={"deal_id": deal["deal_id"], "void_type": payload.void_type, "reason": payload.reason.strip(), "message": f"Tenure voided ({payload.void_type}); property re-opened as available"},
         )
 
+    # PRD Rule: Voiding a closed deal reopens ONLY the Inventory, NOT the Customer Enquiry
     relogged_enquiry_id = None
-    if payload.relog_enquiry:
-        orig_enq = await db.enquiries.find_one({"enquiry_id": deal["enquiry_id"]})
-        if orig_enq:
-            new_enq_id = await generate_enquiry_id(db)
-            new_enq = {
-                "enquiry_id": new_enq_id,
-                "customer_id": orig_enq["customer_id"],
-                "customer_name": orig_enq.get("customer_name"),
-                "customer_phone": orig_enq.get("customer_phone"),
-                "transaction_type": orig_enq.get("transaction_type", "rent"),
-                "bhk": orig_enq.get("bhk"),
-                "furnishing": orig_enq.get("furnishing"),
-                "budget_min": orig_enq.get("budget_min", 0),
-                "budget_max": orig_enq.get("budget_max", 0),
-                "preferred_locations": orig_enq.get("preferred_locations", []),
-                "preferred_societies": orig_enq.get("preferred_societies", []),
-                "tenant_preference": orig_enq.get("tenant_preference"),
-                "lead_source": orig_enq.get("lead_source"),
-                "move_in_date": orig_enq.get("move_in_date"),
-                "remarks": f"Re-logged after tenure void of {deal['deal_id']}: {payload.reason.strip()}",
-                "status": "new",
-                "claimed_by": None,
-                "claimed_by_name": None,
-                "is_locked": False,
-                "created_by": actor_id,
-                "created_at": now,
-                "updated_at": now,
-            }
-            await db.enquiries.insert_one(new_enq)
-            relogged_enquiry_id = new_enq_id
 
     await log_activity(
         db=db,

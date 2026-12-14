@@ -102,7 +102,7 @@ async def visit_doc_to_response(db, doc: dict) -> VisitResponse:
 @router.post("", response_model=VisitResponse, status_code=status.HTTP_201_CREATED)
 async def create_visit(
     payload: VisitCreate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     """
     PRD Section 5.11: Schedule visit for an enquiry and property.
@@ -129,6 +129,22 @@ async def create_visit(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Property '{payload.property_id}' not found.",
+            )
+        if prop.get("status") != "available":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Property '{prop['property_id']}' is {prop.get('status')} and not available for visits.",
+            )
+        # Guard 1: Prevent duplicate active visit for same (customer_id, property_id)
+        dup_visit = await db.visits.find_one({
+            "customer_id": enquiry["customer_id"],
+            "property_id": prop["property_id"],
+            "status": {"$in": ["scheduled", "confirmed", "rescheduled", "claimed"]},
+        })
+        if dup_visit:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"An active visit ({dup_visit['visit_id']}) is already scheduled for this customer and property.",
             )
 
     user_role = current_user.get("role", "executive")
@@ -474,6 +490,14 @@ async def complete_visit(
             detail="Please select a visit outcome before completing the visit.",
         )
 
+    # Guard 3: Visit cannot be marked completed before its scheduled time
+    sched_dt = ensure_utc(doc.get("scheduled_at"))
+    if sched_dt and now < sched_dt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Visit cannot be marked completed before its scheduled date & time.",
+        )
+
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
@@ -491,9 +515,9 @@ async def complete_visit(
         return_document=ReturnDocument.AFTER,
     )
 
-    # Dual Deal Sync: Check if outcome indicates a closed deal (e.g. "Deal Closed", "Booked", "Rented Out", "Sold")
+    # Dual Deal Sync: Only Admin/Executive (NEVER field_executive) can trigger deal closure from visit
     outcome_str = (payload.outcome or "").lower()
-    if any(k in outcome_str for k in ["deal closed", "booked", "closed", "rented", "sold", "won"]):
+    if actor_role != "field_executive" and any(k in outcome_str for k in ["deal closed", "booked", "closed", "rented", "sold", "won"]):
         enquiry = await get_enquiry_doc(db, doc["enquiry_id"])
         prop = await db.properties.find_one({"property_id": doc["property_id"].upper()})
         if prop and enquiry:
@@ -617,12 +641,6 @@ async def reschedule_visit(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
 
-    if not (payload.outcome and payload.outcome.strip()):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Please select a visit outcome before completing the visit.",
-        )
-
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
@@ -671,7 +689,7 @@ async def reschedule_visit(
 async def cancel_visit(
     visit_id: str,
     payload: VisitCancel,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     """Cancel visit with mandatory reason."""
     db = get_database()
@@ -681,12 +699,6 @@ async def cancel_visit(
     doc = await get_visit_doc(db, visit_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
-
-    if not (payload.outcome and payload.outcome.strip()):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Please select a visit outcome before completing the visit.",
-        )
 
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
@@ -740,12 +752,6 @@ async def reassign_visit(
     doc = await get_visit_doc(db, visit_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
-
-    if not (payload.outcome and payload.outcome.strip()):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Please select a visit outcome before completing the visit.",
-        )
 
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
@@ -802,7 +808,7 @@ async def reassign_visit(
 async def close_deal_from_visit(
     visit_id: str,
     payload: dict = {},
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     """
     PRD Section 5.15 & Phase 11:
@@ -950,7 +956,7 @@ async def close_deal_from_visit(
 async def abort_deal_from_visit(
     visit_id: str,
     payload: dict,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     """
     PRD Section 5.15: Abort enquiry directly from visit.

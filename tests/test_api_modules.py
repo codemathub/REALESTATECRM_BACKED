@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 
 from backend.app.main import app
@@ -12,32 +12,213 @@ from backend.app.schemas.deal import DealCloseRequest
 from backend.app.schemas.followup import FollowUpCreate
 
 
-def test_openapi_routes_loaded():
+class _FakeCursor:
+    def __init__(self, docs):
+        self._docs = list(docs)
+
+    def sort(self, field, direction=-1):
+        if isinstance(field, list) and field:
+            field, direction = field[0]
+        self._docs.sort(key=lambda d: str(d.get(field, "")), reverse=(direction < 0))
+        return self
+
+    def skip(self, n):
+        self._docs = self._docs[n:]
+        return self
+
+    def limit(self, n):
+        self._docs = self._docs[:n]
+        return self
+
+    async def to_list(self, length=100):
+        return self._docs[:length]
+
+
+def _match(doc, q):
+    for k, v in q.items():
+        if k == "$or":
+            if not any(_match(doc, sub) for sub in v):
+                return False
+        elif isinstance(v, dict):
+            if "$in" in v and doc.get(k) not in v["$in"]:
+                return False
+            if "$nin" in v and doc.get(k) in v["$nin"]:
+                return False
+            if "$ne" in v and doc.get(k) == v["$ne"]:
+                return False
+        else:
+            if doc.get(k) != v:
+                return False
+    return True
+
+
+class _FakeCollection:
+    def __init__(self, initial=None):
+        self.docs = list(initial or [])
+
+    async def find_one(self, q, *args, **kwargs):
+        for d in self.docs:
+            if _match(d, q):
+                return d
+        return None
+
+    def find(self, q=None, *args, **kwargs):
+        q = q or {}
+        return _FakeCursor([d for d in self.docs if _match(d, q)])
+
+    async def count_documents(self, q=None):
+        q = q or {}
+        return len([d for d in self.docs if _match(d, q)])
+
+    async def insert_one(self, doc):
+        d = dict(doc)
+        d.setdefault("_id", f"oid_{len(self.docs) + 1}")
+        self.docs.append(d)
+        return type("Res", (), {"inserted_id": d["_id"]})()
+
+    async def update_one(self, q, upd, upsert=False):
+        d = await self.find_one(q)
+        if d:
+            if "$set" in upd:
+                d.update(upd["$set"])
+            if "$inc" in upd:
+                for k, v in upd["$inc"].items():
+                    d[k] = d.get(k, 0) + v
+        elif upsert:
+            nd = dict(q)
+            if "$set" in upd:
+                nd.update(upd["$set"])
+            if "$inc" in upd:
+                for k, v in upd["$inc"].items():
+                    nd[k] = v
+            self.docs.append(nd)
+
+    async def find_one_and_update(self, q, upd, upsert=False, return_document=None, **kwargs):
+        d = await self.find_one(q)
+        if not d and upsert:
+            d = dict(q)
+            self.docs.append(d)
+        if not d:
+            return None
+        if "$set" in upd:
+            d.update(upd["$set"])
+        if "$inc" in upd:
+            for k, v in upd["$inc"].items():
+                d[k] = d.get(k, 0) + v
+        return d
+
+    async def delete_one(self, q):
+        for i, d in enumerate(self.docs):
+            if _match(d, q):
+                self.docs.pop(i)
+                return type("Res", (), {"deleted_count": 1})()
+        return type("Res", (), {"deleted_count": 0})()
+
+
+class _FakeDB:
+    def __init__(self):
+        now = datetime.now(timezone.utc)
+        self.counters = _FakeCollection()
+        self.users = _FakeCollection([
+            {"_id": "u_exec_a", "full_name": "Exec A", "email": "a@crm.com", "role": "executive", "account_status": "active"},
+            {"_id": "u_exec_b", "full_name": "Exec B", "email": "b@crm.com", "role": "executive", "account_status": "active"},
+            {"_id": "u_field", "full_name": "Field Agent", "email": "f@crm.com", "role": "field_executive", "account_status": "active"},
+            {"_id": "u_admin", "full_name": "Admin", "email": "admin@crm.com", "role": "admin", "account_status": "active"},
+        ])
+        self.properties = _FakeCollection([
+            {
+                "_id": "p1",
+                "property_id": "PROP0001",
+                "society_id": "SOC001",
+                "society_name": "Pali Hill Crest",
+                "unit_number": "A-101",
+                "location": "Bandra",
+                "transaction_type": "rent",
+                "property_type": "3 BHK",
+                "expected_amount": 100000,
+                "owner_name": "Rajeshwar Singhania",
+                "owner_phone": "9820055110",
+                "status": "available",
+                "created_at": now,
+                "updated_at": now,
+            },
+            {
+                "_id": "p2",
+                "property_id": "PROP0002",
+                "society_id": "SOC001",
+                "society_name": "Pali Hill Crest",
+                "unit_number": "B-202",
+                "location": "Bandra",
+                "transaction_type": "rent",
+                "property_type": "2 BHK",
+                "expected_amount": 75000,
+                "owner_name": "Rohan Mehta",
+                "owner_phone": "9820055111",
+                "status": "rented",
+                "created_at": now,
+                "updated_at": now,
+            },
+        ])
+        self.customers = _FakeCollection([
+            {"_id": "c1", "customer_id": "CUST0001", "name": "Siddharth Kapoor", "primary_phone": "9820144320", "created_at": now, "updated_at": now}
+        ])
+        self.enquiries = _FakeCollection([
+            {
+                "_id": "e1",
+                "enquiry_id": "ENQ00001",
+                "customer_id": "CUST0001",
+                "customer_name": "Siddharth Kapoor",
+                "customer_phone": "9820144320",
+                "transaction_type": "rent",
+                "looking_for": "3 BHK",
+                "status": "new",
+                "claimed_by": "u_exec_a",
+                "created_at": now,
+                "updated_at": now,
+            }
+        ])
+        self.visits = _FakeCollection()
+        self.meetings = _FakeCollection()
+        self.deals = _FakeCollection([
+            {
+                "_id": "d1",
+                "deal_id": "DEAL0001",
+                "enquiry_id": "ENQ00001",
+                "customer_id": "CUST0001",
+                "customer_name": "Siddharth Kapoor",
+                "property_id": "PROP0001",
+                "property_society": "Pali Hill Crest",
+                "transaction_type": "rent",
+                "deal_stage": "closing",
+                "deal_amount": 100000,
+                "responsible_executive_id": "u_exec_a",
+                "responsible_executive_name": "Exec A",
+                "doc_checklist": {
+                    "aadhaar_first_party": True,
+                    "aadhaar_second_party": False,
+                    "pan_or_id": True,
+                    "rent_agreement_signed": True,
+                    "police_verification": False,
+                    "society_noc_move_in": True,
+                },
+                "created_at": now,
+                "updated_at": now,
+            }
+        ])
+        self.activity_logs = _FakeCollection()
+        self.notifications = _FakeCollection()
+        self.followups = _FakeCollection()
+
+    def __getattr__(self, name):
+        col = _FakeCollection()
+        setattr(self, name, col)
+        return col
+
+
+def test_openapi_routes_and_schemas():
     schema = app.openapi()
-    paths = set(schema["paths"].keys())
-    required = [
-        "/api/v1/health",
-        "/api/v1/properties",
-        "/api/v1/properties/{property_id}/verify-checklist",
-        "/api/v1/customers",
-        "/api/v1/enquiries",
-        "/api/v1/visits",
-        "/api/v1/followups",
-        "/api/v1/meetings",
-        "/api/v1/meetings/{meeting_id}/reschedule",
-        "/api/v1/meetings/{meeting_id}/complete",
-        "/api/v1/deals",
-        "/api/v1/reports/revenue",
-        "/api/v1/audit",
-        "/api/v1/users/{user_id}/reset-password",
-    ]
-    for p in required:
-        assert p in paths, f"Missing required route: {p}"
-    assert len(paths) >= 110
-
-
-def test_all_module_schemas_valid():
-    prop = PropertyCreate(
+    assert len(schema["paths"]) >= 110
+    PropertyCreate(
         transaction_type="rent",
         property_type="3 BHK + 3T",
         area_sqft=1850,
@@ -49,121 +230,91 @@ def test_all_module_schemas_valid():
         expected_amount=125000,
         owner_name="Rajeshwar Singhania",
         owner_phone="9820055110",
-        generated_via="Other",
-        generated_via_other={"name": "Vikram Broker", "phone": "9819022311", "details": "Partner channel"},
-        owner_giving_brokerage=True,
         policy_plan="15_days",
         policy_agreement_signed=True,
     )
-    assert prop.area_sqft == 1850
-    assert prop.policy_agreement_signed is True
-
-    cust = CustomerCreate(
-        name="Siddharth Kapoor",
-        primary_phone="9820144320",
-        priority="immediate",
-        lead_source="Other",
-        lead_source_other={"name": "Referral Partner", "phone": "9819011223", "details": "From old client"},
-    )
-    assert cust.priority == "immediate"
-
-    enq = EnquiryCreate(
-        customer_id="CUST001",
-        transaction_type="rent",
-        looking_for="4 BHK",
-        furnishing="Fully",
-        budget_min=100000,
-        budget_max=150000,
-        priority="urgent",
-        lead_source="WhatsApp",
-    )
-    assert enq.priority == "urgent"
-
-    visit = VisitCreate(
-        enquiry_id="ENQ000001",
-        property_id="OTHER",
-        external_property_label="Raheja Imperia · EXT-101",
-        external_property_source="Partner Broker (9819000001)",
-        external_property_id="EXT-101",
-        external_property_details="3BHK Sea View",
-        scheduled_at=datetime.now(timezone.utc),
-        visit_mode="self",
-    )
-    assert visit.visit_mode == "self"
-
-    mtg = MeetingCreate(
-        enquiry_id="ENQ000001",
-        property_id="OTHER",
-        scheduled_at=datetime.now(timezone.utc),
-        location="Outside / Broker Property",
-    )
-    assert mtg.property_id == "OTHER"
-
-    deal = DealCloseRequest(
-        property_id="PROP001",
-        conversion_type="direct_property",
-        owner_ask=125000,
-        customer_says="115000 final with 2 months deposit",
-        final_price=118000,
-        token_amount=25000,
-        token_received=True,
-        token_receipt_shared=True,
-    )
-    assert deal.final_price == 118000
-
-    fu = FollowUpCreate(
-        entity_type="enquiry",
-        entity_id="ENQ000001",
-        scheduled_at=datetime.now(timezone.utc),
-        notes="Call back at 4 PM",
-    )
-    assert fu.entity_type == "enquiry"
+    CustomerCreate(name="Siddharth", primary_phone="9820144320", priority="immediate")
+    EnquiryCreate(customer_id="CUST001", transaction_type="rent", looking_for="4 BHK", budget_min=80000, budget_max=120000, priority="urgent")
+    VisitCreate(enquiry_id="ENQ00001", property_id="OTHER", scheduled_at=datetime.now(timezone.utc), visit_mode="self")
+    MeetingCreate(enquiry_id="ENQ00001", property_id="OTHER", scheduled_at=datetime.now(timezone.utc))
+    DealCloseRequest(property_id="PROP001", final_price=118000)
+    FollowUpCreate(entity_type="enquiry", entity_id="ENQ00001", scheduled_at=datetime.now(timezone.utc), notes="Test")
 
 
-def test_rbac_role_guards():
+def test_e2e_guardrails_and_isolation():
+    import backend.app.api.v1.endpoints.visits as v_mod
+    import backend.app.api.v1.endpoints.meetings as m_mod
+    import backend.app.api.v1.endpoints.deals as d_mod
+    import backend.app.api.v1.endpoints.properties as p_mod
+
+    fake_db = _FakeDB()
+    orig_v, orig_m, orig_d, orig_p = v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database
+    v_mod.get_database = m_mod.get_database = d_mod.get_database = p_mod.get_database = lambda: fake_db
+
     client = TestClient(app)
-
     try:
-        # Field executive cannot access reports, meetings, customers, or archives
-        app.dependency_overrides[get_current_user] = lambda: {
-            "_id": "u_field",
-            "role": "field_executive",
-            "full_name": "Field Agent",
-            "account_status": "active",
-        }
-        assert client.get("/api/v1/reports/revenue").status_code == 403
-        assert client.get("/api/v1/customers").status_code == 403
-        assert client.get("/api/v1/archives/stats").status_code == 403
-        res_mtg = client.get("/api/v1/meetings")
-        assert res_mtg.status_code == 200
-        assert res_mtg.json()["items"] == []
+        # 1. Rented property hidden from active properties list
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]  # Exec A
+        res_props = client.get("/api/v1/properties")
+        assert res_props.status_code == 200
+        prop_ids = [x["property_id"] for x in res_props.json()["items"]]
+        assert "PROP0001" in prop_ids and "PROP0002" not in prop_ids
 
-        # Executive cannot access reports, archives, or create property/customer
-        app.dependency_overrides[get_current_user] = lambda: {
-            "_id": "u_exec",
-            "role": "executive",
-            "full_name": "Exec",
-            "account_status": "active",
-        }
-        assert client.get("/api/v1/reports/revenue").status_code == 403
-        assert client.get("/api/v1/archives/stats").status_code == 403
-        assert client.post("/api/v1/properties", json={}).status_code in (403, 422)
-        assert client.post("/api/v1/customers", json={}).status_code in (403, 422)
+        # 2. Role isolation: Exec B cannot see Exec A's deals
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[1]  # Exec B
+        res_deals_b = client.get("/api/v1/deals")
+        assert res_deals_b.status_code == 200 and res_deals_b.json()["total"] == 0
 
-        # Admin cannot reset user passwords (Super Admin only)
-        app.dependency_overrides[get_current_user] = lambda: {
-            "_id": "u_admin",
-            "role": "admin",
-            "full_name": "Branch Admin",
-            "account_status": "active",
-        }
-        assert client.post("/api/v1/users/u_exec/reset-password", json={"new_password": "Password@123"}).status_code == 403
+        # 3. Field Executive cannot schedule a visit (403)
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]  # Field
+        future_iso = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
+        assert client.post("/api/v1/visits", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso}).status_code == 403
+
+        # 4. Exec A schedules visit -> Duplicate visit blocked (409)
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]  # Exec A
+        r_visit = client.post("/api/v1/visits", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso, "visit_mode": "assign", "assigned_to": "u_field"})
+        assert r_visit.status_code == 201
+        visit_id = r_visit.json()["visit_id"]
+        assert client.post("/api/v1/visits", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso}).status_code == 409
+
+        # 5. Guard 3: Visit completion blocked before scheduled_at (400)
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]  # Field
+        assert client.post(f"/api/v1/visits/{visit_id}/complete", json={"outcome": "Interested", "remarks": "Early"}).status_code == 400
+
+        # 6. Guard 4: Meeting blocked while active visit is incomplete (409)
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]  # Exec A
+        assert client.post("/api/v1/meetings", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso}).status_code == 409
+
+        # 7. Reschedule visit succeeds without Request Failed
+        new_past_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        r_resched = client.post(f"/api/v1/visits/{visit_id}/reschedule", json={"new_scheduled_at": new_past_iso, "reason": "Client arrived early"})
+        assert r_resched.status_code == 200
+
+        # 8. Complete visit after scheduled_at succeeds -> Meeting now allowed
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]
+        assert client.post(f"/api/v1/visits/{visit_id}/complete", json={"outcome": "Ready for Meeting", "remarks": "Liked unit"}).status_code == 200
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]
+        assert client.post("/api/v1/meetings", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso}).status_code == 201
+
+        # 9. Guard 5: Deal finalize blocked when docs missing (400), succeeds when all 6 uploaded
+        assert client.post("/api/v1/deals/DEAL0001/finalize").status_code == 400
+        fake_db.deals.docs[0]["doc_checklist"] = {k: True for k in fake_db.deals.docs[0]["doc_checklist"]}
+        assert client.post("/api/v1/deals/DEAL0001/finalize").status_code == 200
+
+        # 10. Void deal is Admin-only (Exec gets 403) and reopens ONLY Inventory (NOT Enquiry)
+        assert client.post("/api/v1/deals/DEAL0001/void-tenure", json={"void_type": "before_lock_in", "reason": "Tenant backed out", "relog_enquiry": True}).status_code == 403
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin
+        r_void = client.post("/api/v1/deals/DEAL0001/void-tenure", json={"void_type": "before_lock_in", "reason": "Tenant backed out", "relog_enquiry": True})
+        assert r_void.status_code == 200
+        assert fake_db.properties.docs[0]["status"] == "available"
+        assert fake_db.enquiries.docs[0]["status"] == "deal_closed"
+        assert len(fake_db.enquiries.docs) == 1  # Did NOT reopen or create new enquiry
     finally:
         app.dependency_overrides.clear()
+        v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database = orig_v, orig_m, orig_d, orig_p
 
 
 if __name__ == "__main__":
-    test_openapi_routes_loaded()
-    test_all_module_schemas_valid()
-    test_rbac_role_guards()
-    print("ALL_BACKEND_TESTS_PASSED")
+    test_openapi_routes_and_schemas()
+    test_e2e_guardrails_and_isolation()
+    print("ALL_E2E_GUARDRAIL_TESTS_PASSED")

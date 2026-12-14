@@ -40,6 +40,8 @@ def _serialize_meeting(doc: Dict[str, Any]) -> MeetingResponse:
         rescheduled_count=doc.get("rescheduled_count", 0),
         scheduled_by_id=doc["scheduled_by_id"],
         scheduled_by_name=doc["scheduled_by_name"],
+        responsible_user_id=doc.get("responsible_user_id") or doc.get("scheduled_by_id"),
+        responsible_user_name=doc.get("responsible_user_name") or doc.get("scheduled_by_name"),
         completed_by_id=doc.get("completed_by_id"),
         completed_by_name=doc.get("completed_by_name"),
         completed_at=ensure_utc(doc["completed_at"]) if doc.get("completed_at") else None,
@@ -66,8 +68,6 @@ async def list_meetings(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     role = current_user.get("role")
-    if role == "field_executive":
-        return MeetingListResponse(items=[], total=0)
     db = get_database()
 
     query: Dict[str, Any] = {}
@@ -78,7 +78,12 @@ async def list_meetings(
     if status_filter:
         query["status"] = status_filter
     if role == "executive":
-        query["scheduled_by_id"] = str(current_user["_id"])
+        query["$or"] = [
+            {"scheduled_by_id": str(current_user["_id"])},
+            {"responsible_user_id": str(current_user["_id"])},
+        ]
+    elif role == "field_executive":
+        query["responsible_user_id"] = str(current_user["_id"])
 
     docs = await db.meetings.find(query).sort("scheduled_at", -1).to_list(length=500)
     return MeetingListResponse(items=[_serialize_meeting(d) for d in docs], total=len(docs))
@@ -111,6 +116,17 @@ async def schedule_meeting(
 
     enq_id = enquiry["enquiry_id"]
     prop_id = "OTHER" if is_outside_prop else prop["property_id"]
+
+    # Guard 4: Cannot schedule a meeting if an active/incomplete Visit exists for this lead
+    incomplete_visit = await db.visits.find_one({
+        "enquiry_id": enq_id,
+        "status": {"$in": ["scheduled", "confirmed", "rescheduled", "claimed"]},
+    })
+    if incomplete_visit:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot schedule a meeting while Visit {incomplete_visit['visit_id']} is still active/incomplete for this lead.",
+        )
 
     # Duplicate Meeting Guard: cannot schedule >1 active meeting for the same property and same customer/enquiry
     active_statuses = ["scheduled", "rescheduled"]
@@ -159,6 +175,8 @@ async def schedule_meeting(
         "rescheduled_count": 0,
         "scheduled_by_id": actor_id,
         "scheduled_by_name": actor_name,
+        "responsible_user_id": payload.responsible_user_id or actor_id,
+        "responsible_user_name": payload.responsible_user_name or actor_name,
         "completed_by_id": None,
         "completed_by_name": None,
         "completed_at": None,
@@ -201,7 +219,7 @@ async def schedule_meeting(
 async def reschedule_meeting(
     meeting_id: str,
     payload: MeetingRescheduleRequest,
-    current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin", "executive"])),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     db = get_database()
     meeting = await _get_meeting_doc(db, meeting_id)
@@ -215,7 +233,9 @@ async def reschedule_meeting(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
-    if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id:
+    if actor_role == "field_executive" and meeting.get("responsible_user_id") != actor_id:
+        raise HTTPException(status_code=403, detail="Field Executives can only reschedule meetings assigned to them")
+    if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id and meeting.get("responsible_user_id") != actor_id:
         enq = await get_enquiry_doc(db, meeting["enquiry_id"])
         owner_id = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to")
         if owner_id != actor_id:
@@ -279,7 +299,9 @@ async def complete_meeting(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
-    if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id:
+    if actor_role == "field_executive" and meeting.get("responsible_user_id") != actor_id:
+        raise HTTPException(status_code=403, detail="Field Executives can only reschedule meetings assigned to them")
+    if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id and meeting.get("responsible_user_id") != actor_id:
         enq = await get_enquiry_doc(db, meeting["enquiry_id"])
         owner_id = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to")
         if owner_id != actor_id:
