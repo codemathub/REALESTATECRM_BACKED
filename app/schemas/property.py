@@ -159,6 +159,7 @@ class PropertyResponse(PropertyBase):
     verified_by: Optional[str] = None
     verified_by_name: Optional[str] = None
     verified_at: Optional[datetime] = None
+    verification_links: Optional[dict] = None
     created_by: str
     created_by_name: Optional[str] = None
     updated_by: Optional[str] = None

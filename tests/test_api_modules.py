@@ -361,11 +361,17 @@ def test_e2e_guardrails_and_isolation():
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]  # Exec A
         assert client.post("/api/v1/properties/PROP0001/policy-task", json={"action": "assign", "assigned_to": "u_field"}).status_code == 403
         assert client.patch("/api/v1/properties/PROP0001", json={"expected_amount": 99999}).status_code == 403
-        # 14. Executive Verification Gate (400 without media) -> Upload Media -> Verify -> Admin Notified -> Admin Revert
-        assert client.post("/api/v1/properties/PROP0001/verify-checklist", json={"photos_collected": True, "video_collected": True}).status_code == 400
-        assert client.post("/api/v1/properties/PROP0001/verification-media", json={"photos": ["https://example.com/p1.jpg"], "video_url": "https://example.com/v1.mp4"}).status_code == 200
-        r_ver = client.post("/api/v1/properties/PROP0001/verify-checklist", json={"photos_collected": True, "video_collected": True})
+        # 14. Executive Link-Based Verification (invalid URL -> 400; optional Drive/YT/Insta links + 2 checkboxes -> Verified -> Admin Notified -> Admin Revert)
+        assert client.post("/api/v1/properties/PROP0001/verify-checklist", json={"photos_collected": True, "drive_link": "not-a-url"}).status_code == 400
+        r_ver = client.post("/api/v1/properties/PROP0001/verify-checklist", json={
+            "photos_collected": True,
+            "video_collected": True,
+            "drive_link": "https://drive.google.com/drive/folders/abc",
+            "youtube_link": "https://youtube.com/watch?v=xyz",
+            "instagram_link": "",
+        })
         assert r_ver.status_code == 200 and r_ver.json()["is_verified"] is True
+        assert r_ver.json()["verification_links"]["drive_link"] == "https://drive.google.com/drive/folders/abc"
         assert any("Verified by" in n.get("title", "") for n in fake_db.notifications.docs)
         assert client.post("/api/v1/properties/PROP0001/revert-verification", json={"reason": "Blurry"}).status_code == 403
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin
@@ -373,6 +379,20 @@ def test_e2e_guardrails_and_isolation():
         assert r_rev.status_code == 200 and r_rev.json()["is_verified"] is False
         assert client.post("/api/v1/properties/PROP0001/policy-task", json={"action": "assign", "assigned_to": "u_field", "notes": "Shoot video"}).json()["policy_task_status"] == "PENDING"
         assert client.post("/api/v1/properties/PROP0001/policy-task", json={"action": "complete", "proof": "Uploaded 3 photos + video"}).json()["policy_task_status"] == "COMPLETED"
+
+        # 15. Field Staff Mobile Visibility Toggle (Admin Only): hidden by default, revealed when Admin toggles
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]  # Field
+        r_fv = client.get("/api/v1/visits")
+        assert r_fv.status_code == 200
+        v_first = next(x for x in r_fv.json()["items"] if x["visit_id"] == visit_id)
+        assert v_first["customer_phone"] == "" and v_first["owner_phone"] is None
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]  # Exec A blocked (403)
+        assert client.patch(f"/api/v1/visits/{visit_id}/mobile-visibility", json={"allow_customer_mobile": True}).status_code == 403
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin enables
+        assert client.patch(f"/api/v1/visits/{visit_id}/mobile-visibility", json={"allow_customer_mobile": True, "allow_owner_mobile": True}).status_code == 200
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]  # Field now sees mobiles
+        v_after = next(x for x in client.get("/api/v1/visits").json()["items"] if x["visit_id"] == visit_id)
+        assert v_after["customer_phone"] == "9820144320" and v_after["owner_phone"] == fake_db.properties.docs[0]["owner_phone"]
     finally:
         app.dependency_overrides.clear()
         v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database = orig_v, orig_m, orig_d, orig_p

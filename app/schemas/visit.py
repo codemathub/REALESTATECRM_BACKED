@@ -14,6 +14,8 @@ class VisitCreate(BaseModel):
     external_property_id: Optional[str] = Field(None, max_length=100, description="Outside property ID/unit reference")
     external_property_details: Optional[str] = Field(None, max_length=1000, description="Full outside property details for Field Agent")
     notes: Optional[str] = Field(None, max_length=1000, description="Visit prep or client notes")
+    allow_customer_mobile: bool = Field(False, description="Admin-only: allow field staff to view customer mobile")
+    allow_owner_mobile: bool = Field(False, description="Admin-only: allow field staff to view owner/source mobile")
 
 
 class VisitComplete(BaseModel):
@@ -33,6 +35,11 @@ class VisitCancel(BaseModel):
 
 class VisitReassign(BaseModel):
     new_assigned_to: str = Field(..., description="Executive user ID to reassign visit to")
+
+
+class VisitMobileVisibilityUpdate(BaseModel):
+    allow_customer_mobile: Optional[bool] = None
+    allow_owner_mobile: Optional[bool] = None
 
 
 class VisitResponse(BaseModel):
@@ -62,6 +69,13 @@ class VisitResponse(BaseModel):
     external_property_source: Optional[str] = None
     external_property_id: Optional[str] = None
     external_property_details: Optional[str] = None
+    owner_name: Optional[str] = None
+    owner_phone: Optional[str] = None
+    unit_number: Optional[str] = None
+    furnishing: Optional[str] = None
+    area_sqft: Optional[float] = None
+    allow_customer_mobile: bool = False
+    allow_owner_mobile: bool = False
     outcome: Optional[str] = None
     remarks: Optional[str] = None
     reschedule_reason: Optional[str] = None

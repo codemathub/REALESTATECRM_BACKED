@@ -80,6 +80,7 @@ def property_doc_to_response(doc: dict) -> PropertyResponse:
         live_video_url=doc.get("live_video_url"),
         is_verified=bool(doc.get("is_verified", False)),
         verification_checklist=doc.get("verification_checklist", {}),
+        verification_links=doc.get("verification_links"),
         verified_by=str(doc["verified_by"]) if doc.get("verified_by") else None,
         verified_by_name=doc.get("verified_by_name"),
         verified_at=ensure_utc(doc.get("verified_at")),
@@ -897,7 +898,7 @@ async def update_verification_checklist(
     payload: dict,
     current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
-    """Admin, Super Admin, or Executive updates Verification Checklist (requires uploaded media proof)."""
+    """Admin, Super Admin, or Executive updates Verification Checklist with optional Drive/YouTube/Instagram links."""
     db = get_database()
     existing = await db.properties.find_one({"property_id": property_id.upper()})
     if not existing:
@@ -906,13 +907,26 @@ async def update_verification_checklist(
     now = datetime.now(timezone.utc)
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
-    has_uploaded_media = bool((existing.get("property_images") or []) or (existing.get("verification_media") or []))
 
-    if payload.get("photos_collected") is True and not has_uploaded_media:
-        raise HTTPException(
-            status_code=400,
-            detail="Please upload at least one verification photo before marking Photos Collected / Verified.",
-        )
+    # Optional Drive / YouTube / Instagram links (validate URL format only when non-empty)
+    v_links = dict(existing.get("verification_links") or {})
+    link_labels = {
+        "drive_link": "Google Drive link",
+        "youtube_link": "YouTube link",
+        "instagram_link": "Instagram video link",
+    }
+    for lk, label in link_labels.items():
+        if lk in payload:
+            raw_val = str(payload.get(lk) or "").strip()
+            if raw_val:
+                if not re.match(r"^https?://[^\s]+$", raw_val, re.IGNORECASE):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Please enter a valid URL starting with http:// or https:// for {label}.",
+                    )
+                v_links[lk] = raw_val
+            else:
+                v_links.pop(lk, None)
 
     checklist = dict(existing.get("verification_checklist") or {})
     all_keys = ["photos_collected", "video_collected"] if actor_role == "executive" else ["photos_collected", "video_collected", "posted_listed"]
@@ -933,14 +947,10 @@ async def update_verification_checklist(
             changed.append(f"{k}={'Yes' if checked else 'No'}")
 
     all_done = all(bool((checklist.get(k) or {}).get("checked")) for k in required_keys)
-    if all_done and not has_uploaded_media:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot complete verification without uploaded verification photos/media.",
-        )
 
     set_fields: dict = {
         "verification_checklist": checklist,
+        "verification_links": v_links,
         "updated_at": now,
         "updated_by": str(current_user["_id"]),
     }
@@ -949,10 +959,13 @@ async def update_verification_checklist(
         set_fields["verified_by"] = str(current_user["_id"])
         set_fields["verified_by_name"] = actor_name
         set_fields["verified_at"] = now
+    elif any(k in payload for k in ["photos_collected", "video_collected"]):
+        set_fields["is_verified"] = False
 
     await db.properties.update_one({"property_id": existing["property_id"]}, {"$set": set_fields})
     updated = await db.properties.find_one({"property_id": existing["property_id"]})
 
+    links_summary = ", ".join(f"{k.replace('_link', '')}: {v}" for k, v in v_links.items() if v)
     await log_activity(
         db=db,
         event_type="property.verified" if all_done else "property.verification_updated",
@@ -964,8 +977,8 @@ async def update_verification_checklist(
         details={
             "checklist_updates": changed,
             "is_verified": all_done,
-            "media_count": len(existing.get("property_images") or []) + len(existing.get("verification_media") or []),
-            "message": f"Verification updated by {actor_name} ({', '.join(changed)})",
+            "verification_links": v_links,
+            "message": f"Verification updated by {actor_name} ({', '.join(changed)})" + (f" • Links: {links_summary}" if links_summary else ""),
         },
     )
     if all_done and actor_role == "executive":
@@ -973,7 +986,7 @@ async def update_verification_checklist(
             db=db,
             target_roles=["super_admin", "admin"],
             title=f"Property {existing['property_id']} Verified by {actor_name}",
-            body=f"{actor_name} uploaded proof & verified {existing.get('society_name') or existing['property_id']}.",
+            body=f"{actor_name} verified {existing.get('society_name') or existing['property_id']}." + (f" Links: {links_summary}" if links_summary else ""),
             notification_type="property_verified",
             entity_type="property",
             entity_id=existing["property_id"],

@@ -14,6 +14,7 @@ from backend.app.schemas.visit import (
     VisitReschedule,
     VisitCancel,
     VisitReassign,
+    VisitMobileVisibilityUpdate,
     VisitResponse,
     VisitsListResponse,
 )
@@ -62,12 +63,17 @@ async def visit_doc_to_response(db, doc: dict, strip_financials: bool = False) -
     # Timezone normalization: ensure UTC tzinfo so serialization outputs trailing 'Z'
     scheduled_dt = ensure_utc(doc.get("scheduled_at"))
 
+    allow_cust_mob = bool(doc.get("allow_customer_mobile", False))
+    allow_own_mob = bool(doc.get("allow_owner_mobile", False))
+    visible_customer_phone = doc.get("customer_phone", "") if (not strip_financials or allow_cust_mob) else ""
+    visible_owner_phone = doc.get("owner_phone") if (not strip_financials or allow_own_mob) else None
+
     return VisitResponse(
         id=str(doc["_id"]),
         visit_id=doc["visit_id"],
         customer_id=doc["customer_id"],
         customer_name=doc.get("customer_name", "Unknown"),
-        customer_phone=doc.get("customer_phone", ""),
+        customer_phone=visible_customer_phone,
         enquiry_id=doc["enquiry_id"],
         property_id=doc["property_id"],
         property_society=doc.get("property_society", ""),
@@ -89,6 +95,13 @@ async def visit_doc_to_response(db, doc: dict, strip_financials: bool = False) -
         external_property_source=doc.get("external_property_source"),
         external_property_id=doc.get("external_property_id"),
         external_property_details=doc.get("external_property_details"),
+        owner_name=doc.get("owner_name"),
+        owner_phone=visible_owner_phone,
+        unit_number=doc.get("unit_number"),
+        furnishing=doc.get("furnishing"),
+        area_sqft=doc.get("area_sqft"),
+        allow_customer_mobile=allow_cust_mob,
+        allow_owner_mobile=allow_own_mob,
         outcome=doc.get("outcome"),
         remarks=doc.get("remarks"),
         reschedule_reason=doc.get("reschedule_reason"),
@@ -175,6 +188,7 @@ async def create_visit(
     prop_id_val = "OTHER" if is_other_prop else prop["property_id"]
     prop_soc_val = (payload.external_property_label or "Other / External Property") if is_other_prop else prop.get("society_name", "")
 
+    is_admin_actor = user_role in ("super_admin", "admin")
     visit_doc = {
         "visit_id": visit_id,
         "customer_id": enquiry["customer_id"],
@@ -194,6 +208,13 @@ async def create_visit(
         "external_property_source": payload.external_property_source if is_other_prop else None,
         "external_property_id": payload.external_property_id if is_other_prop else None,
         "external_property_details": payload.external_property_details if is_other_prop else None,
+        "owner_name": (payload.external_property_source if is_other_prop else prop.get("owner_name")),
+        "owner_phone": (None if is_other_prop else prop.get("owner_phone")),
+        "unit_number": (payload.external_property_id if is_other_prop else prop.get("unit_number")),
+        "furnishing": (None if is_other_prop else prop.get("furnishing")),
+        "area_sqft": (None if is_other_prop else prop.get("area_sqft")),
+        "allow_customer_mobile": bool(payload.allow_customer_mobile) if is_admin_actor else False,
+        "allow_owner_mobile": bool(payload.allow_owner_mobile) if is_admin_actor else False,
         "claim_status": claim_status,
         "claimed_by": None,
         "claimed_at": None,
@@ -244,6 +265,13 @@ async def create_visit(
             "claim_status": claim_status,
             "visit_mode": visit_mode,
             "assigned_to": assigned_to,
+            "external_property_source": payload.external_property_source if is_other_prop else None,
+            "external_property_id": payload.external_property_id if is_other_prop else None,
+            "external_property_details": payload.external_property_details if is_other_prop else None,
+            "message": (
+                f"Visit {visit_id} scheduled at {prop_soc_val}"
+                + (f" (From: {payload.external_property_source}, ID: {payload.external_property_id} — {payload.external_property_details})" if is_other_prop and (payload.external_property_source or payload.external_property_details) else "")
+            ),
         },
     )
     await log_activity(
@@ -1176,4 +1204,43 @@ async def get_visit_timeline(
             "created_at": ensure_utc(ev.get("created_at")),
         })
     return {"visit_id": doc["visit_id"], "items": items, "total": len(items)}
+
+
+@router.patch("/{visit_id}/mobile-visibility", response_model=VisitResponse, summary="Admin toggles Customer/Owner mobile visibility for Field Staff")
+async def update_visit_mobile_visibility(
+    visit_id: str,
+    payload: VisitMobileVisibilityUpdate,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    doc = await get_visit_doc(db, visit_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+
+    now = datetime.now(timezone.utc)
+    update_fields: dict = {"updated_at": now}
+    if payload.allow_customer_mobile is not None:
+        update_fields["allow_customer_mobile"] = bool(payload.allow_customer_mobile)
+    if payload.allow_owner_mobile is not None:
+        update_fields["allow_owner_mobile"] = bool(payload.allow_owner_mobile)
+
+    await db.visits.update_one({"visit_id": doc["visit_id"]}, {"$set": update_fields})
+    updated_doc = await db.visits.find_one({"visit_id": doc["visit_id"]})
+
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"
+    await log_activity(
+        db=db,
+        event_type="visit.mobile_visibility_updated",
+        entity_type="visit",
+        entity_id=doc["visit_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=actor_name,
+        actor_role=current_user.get("role", "admin"),
+        details={
+            "allow_customer_mobile": updated_doc.get("allow_customer_mobile", False),
+            "allow_owner_mobile": updated_doc.get("allow_owner_mobile", False),
+            "message": f"Mobile visibility updated by {actor_name} (Customer: {updated_doc.get('allow_customer_mobile', False)}, Owner: {updated_doc.get('allow_owner_mobile', False)})",
+        },
+    )
+    return await visit_doc_to_response(db, updated_doc)
 
