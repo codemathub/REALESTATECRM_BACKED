@@ -312,6 +312,7 @@ def test_e2e_guardrails_and_isolation():
         r_mtg = client.post("/api/v1/meetings", json={"enquiry_id": "ENQ00001", "property_id": "PROP0001", "scheduled_at": future_iso})
         assert r_mtg.status_code == 201
         mtg_id = r_mtg.json()["id"]
+        assert any(n.get("user_id") == "u_exec_a" and "Scheduled" in n.get("title", "") for n in fake_db.notifications.docs)
         assert client.post(f"/api/v1/meetings/{mtg_id}/complete", json={"outcome": "meeting_followup", "notes": "Discussed rent terms, awaiting spouse approval"}).status_code == 200
         assert client.post(f"/api/v1/meetings/{mtg_id}/complete", json={"outcome": "deal_closed", "notes": "Agreed"}).status_code == 400  # Missing token
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin marks successful -> notifies Exec A

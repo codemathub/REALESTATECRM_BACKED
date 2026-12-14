@@ -193,6 +193,23 @@ async def schedule_meeting(
         {"$set": {"status": "meeting_scheduled", "updated_at": now}},
     )
 
+    notify_targets = set()
+    exec_owner = enquiry.get("claimed_by") or enquiry.get("assigned_to") or actor_id
+    if exec_owner:
+        notify_targets.add(str(exec_owner))
+    if doc.get("responsible_user_id"):
+        notify_targets.add(str(doc["responsible_user_id"]))
+    for target_uid in notify_targets:
+        await create_in_app_notification(
+            db=db,
+            user_id=target_uid,
+            title=f"Meeting {meeting_id} Scheduled",
+            body=f"Meeting scheduled for {doc.get('customer_name') or enq_id} on {prop_label}.",
+            notification_type="meeting_scheduled",
+            entity_type="enquiry",
+            entity_id=enq_id,
+        )
+
     msg = f"Meeting {meeting_id} scheduled for {doc.get('customer_name') or enq_id} on property {prop_label}"
     await log_activity(
         db=db,
