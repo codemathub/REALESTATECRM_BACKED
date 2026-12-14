@@ -45,6 +45,7 @@ class PropertyBase(BaseModel):
     generated_via: Optional[str] = None
     generated_via_other: Optional[Dict[str, Optional[str]]] = None
     owner_giving_brokerage: bool = True
+    allow_owner_mobile: bool = True
 
     # Verification & Media
     property_images: List[str] = Field(default_factory=list)
@@ -122,6 +123,7 @@ class PropertyUpdate(BaseModel):
     policy_agreement_signed: Optional[bool] = None
     policy_token_amount: Optional[float] = Field(None, ge=0)
     policy_token_status: Optional[Literal["none", "collected_refundable", "refunded", "forfeited_client_fault"]] = None
+    allow_owner_mobile: Optional[bool] = None
     policy_start_date: Optional[datetime] = None
 
     @field_validator("owner_name")

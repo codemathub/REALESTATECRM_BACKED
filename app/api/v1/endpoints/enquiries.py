@@ -69,6 +69,7 @@ def enquiry_doc_to_response(doc: dict) -> EnquiryResponse:
         reassigned_at=ensure_utc(doc.get("reassigned_at")),
         reassigned_from_name=doc.get("reassigned_from_name"),
         notes=doc.get("notes"),
+        allow_customer_mobile=bool(doc.get("allow_customer_mobile", True)),
         last_followup_at=ensure_utc(doc.get("last_followup_at")),
         next_followup_at=ensure_utc(doc.get("next_followup_at")),
         created_by=str(doc.get("created_by", "")),
@@ -996,6 +997,38 @@ async def get_enquiry_timeline(
     # Sort all events chronologically descending (newest first)
     events.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
     return {"enquiry_id": doc["enquiry_id"], "events": events}
+
+
+@router.patch("/{enquiry_id}/mobile-visibility", response_model=EnquiryResponse, summary="Admin toggles Customer mobile visibility for Field Staff")
+async def update_enquiry_mobile_visibility(
+    enquiry_id: str,
+    payload: dict,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    doc = await get_enquiry_doc(db, enquiry_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
+
+    allow_val = bool(payload.get("allow_customer_mobile", True))
+    now = datetime.now(timezone.utc)
+    await db.enquiries.update_one(
+        {"enquiry_id": doc["enquiry_id"]},
+        {"$set": {"allow_customer_mobile": allow_val, "updated_at": now, "updated_by": str(current_user["_id"])}},
+    )
+    updated = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]})
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"
+    await log_activity(
+        db=db,
+        event_type="enquiry.mobile_visibility_updated",
+        entity_type="enquiry",
+        entity_id=doc["enquiry_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=actor_name,
+        actor_role=current_user.get("role", "admin"),
+        details={"allow_customer_mobile": allow_val, "message": f"Customer mobile visibility set to {allow_val} by {actor_name}"},
+    )
+    return enquiry_doc_to_response(updated)
 
 
 @router.delete("/{enquiry_id}", status_code=status.HTTP_200_OK)

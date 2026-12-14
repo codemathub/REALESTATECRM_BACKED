@@ -38,6 +38,7 @@ class EnquiryBase(BaseModel):
     status: EnquiryStatus = "new"
     responsible_employee_id: Optional[str] = None
     notes: Optional[str] = None
+    allow_customer_mobile: bool = True
 
 
 class EnquiryCreate(EnquiryBase):
@@ -62,6 +63,7 @@ class EnquiryUpdate(BaseModel):
     abort_reason: Optional[str] = None
     responsible_employee_id: Optional[str] = None
     notes: Optional[str] = None
+    allow_customer_mobile: Optional[bool] = None
 
 
 class EnquiryStatusChange(BaseModel):

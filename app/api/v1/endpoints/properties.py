@@ -75,6 +75,7 @@ def property_doc_to_response(doc: dict) -> PropertyResponse:
         generated_via=doc.get("generated_via"),
         generated_via_other=doc.get("generated_via_other"),
         owner_giving_brokerage=bool(doc.get("owner_giving_brokerage", True)),
+        allow_owner_mobile=bool(doc.get("allow_owner_mobile", True)),
         property_images=doc.get("property_images", []),
         live_video_recorded=bool(doc.get("live_video_recorded", False)),
         live_video_url=doc.get("live_video_url"),
@@ -555,6 +556,38 @@ async def update_property(
         )
 
     return property_doc_to_response(updated_doc)
+
+
+@router.patch("/{property_id}/mobile-visibility", response_model=PropertyResponse, summary="Admin toggles Owner mobile visibility for Field Staff")
+async def update_property_mobile_visibility(
+    property_id: str,
+    payload: dict,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    existing = await get_property_doc(db, property_id)
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Property '{property_id}' not found.")
+
+    allow_val = bool(payload.get("allow_owner_mobile", True))
+    now = datetime.now(timezone.utc)
+    await db.properties.update_one(
+        {"property_id": existing["property_id"]},
+        {"$set": {"allow_owner_mobile": allow_val, "updated_at": now, "updated_by": str(current_user["_id"])}},
+    )
+    updated = await db.properties.find_one({"property_id": existing["property_id"]})
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"
+    await log_activity(
+        db=db,
+        event_type="property.mobile_visibility_updated",
+        entity_type="property",
+        entity_id=existing["property_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=actor_name,
+        actor_role=current_user.get("role", "admin"),
+        details={"allow_owner_mobile": allow_val, "message": f"Owner mobile visibility set to {allow_val} by {actor_name}"},
+    )
+    return property_doc_to_response(updated)
 
 
 @router.post("/{property_id}/verify", response_model=PropertyResponse, summary="Verify & approve property (Admin / Super Admin)")

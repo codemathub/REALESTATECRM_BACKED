@@ -1,6 +1,7 @@
 from datetime import datetime
 from typing import List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from backend.app.services.property_service import validate_real_mobile
 
 
 class VisitCreate(BaseModel):
@@ -13,9 +14,20 @@ class VisitCreate(BaseModel):
     external_property_source: Optional[str] = Field(None, max_length=200, description="Where outside property is from (Broker/Portal/Owner)")
     external_property_id: Optional[str] = Field(None, max_length=100, description="Outside property ID/unit reference")
     external_property_details: Optional[str] = Field(None, max_length=1000, description="Full outside property details for Field Agent")
+    external_owner_name: Optional[str] = Field(None, max_length=120, description="External property owner/contact name")
+    external_owner_phone: Optional[str] = Field(None, max_length=20, description="External property owner/contact mobile")
+    external_furnishing: Optional[str] = Field(None, max_length=30, description="Semi | Fully | Raw")
     notes: Optional[str] = Field(None, max_length=1000, description="Visit prep or client notes")
-    allow_customer_mobile: bool = Field(False, description="Admin-only: allow field staff to view customer mobile")
-    allow_owner_mobile: bool = Field(False, description="Admin-only: allow field staff to view owner/source mobile")
+    allow_customer_mobile: bool = Field(True, description="Admin-only: allow field staff to view customer mobile")
+    allow_owner_mobile: bool = Field(True, description="Admin-only: allow field staff to view owner mobile")
+    allow_external_owner_mobile: bool = Field(True, description="Admin-only: allow field staff to view outside property owner mobile")
+
+    @field_validator("external_owner_phone")
+    @classmethod
+    def validate_ext_owner_phone(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not v.strip():
+            return None
+        return validate_real_mobile(v, field_name="External owner mobile number")
 
 
 class VisitComplete(BaseModel):
@@ -40,6 +52,7 @@ class VisitReassign(BaseModel):
 class VisitMobileVisibilityUpdate(BaseModel):
     allow_customer_mobile: Optional[bool] = None
     allow_owner_mobile: Optional[bool] = None
+    allow_external_owner_mobile: Optional[bool] = None
 
 
 class VisitResponse(BaseModel):
@@ -69,13 +82,17 @@ class VisitResponse(BaseModel):
     external_property_source: Optional[str] = None
     external_property_id: Optional[str] = None
     external_property_details: Optional[str] = None
+    external_owner_name: Optional[str] = None
+    external_owner_phone: Optional[str] = None
+    external_furnishing: Optional[str] = None
     owner_name: Optional[str] = None
     owner_phone: Optional[str] = None
     unit_number: Optional[str] = None
     furnishing: Optional[str] = None
     area_sqft: Optional[float] = None
-    allow_customer_mobile: bool = False
-    allow_owner_mobile: bool = False
+    allow_customer_mobile: bool = True
+    allow_owner_mobile: bool = True
+    allow_external_owner_mobile: bool = True
     outcome: Optional[str] = None
     remarks: Optional[str] = None
     reschedule_reason: Optional[str] = None

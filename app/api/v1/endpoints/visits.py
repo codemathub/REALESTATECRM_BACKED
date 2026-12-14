@@ -63,10 +63,20 @@ async def visit_doc_to_response(db, doc: dict, strip_financials: bool = False) -
     # Timezone normalization: ensure UTC tzinfo so serialization outputs trailing 'Z'
     scheduled_dt = ensure_utc(doc.get("scheduled_at"))
 
-    allow_cust_mob = bool(doc.get("allow_customer_mobile", False))
-    allow_own_mob = bool(doc.get("allow_owner_mobile", False))
+    # Inherit Customer Mobile visibility from Enquiry and Owner Mobile visibility from Inventory (or Visit for External)
+    enq_doc = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]}) if doc.get("enquiry_id") else None
+    is_ext = doc.get("property_id") == "OTHER"
+    prop_doc = (await db.properties.find_one({"property_id": doc["property_id"]})) if (not is_ext and doc.get("property_id")) else None
+
+    allow_cust_mob = bool((enq_doc or {}).get("allow_customer_mobile", doc.get("allow_customer_mobile", True)))
+    if is_ext:
+        allow_own_mob = bool(doc.get("allow_external_owner_mobile", doc.get("allow_owner_mobile", True)))
+    else:
+        allow_own_mob = bool((prop_doc or {}).get("allow_owner_mobile", doc.get("allow_owner_mobile", True)))
+
+    raw_owner_phone = doc.get("external_owner_phone") or doc.get("owner_phone") or (prop_doc or {}).get("owner_phone")
     visible_customer_phone = doc.get("customer_phone", "") if (not strip_financials or allow_cust_mob) else ""
-    visible_owner_phone = doc.get("owner_phone") if (not strip_financials or allow_own_mob) else None
+    visible_owner_phone = raw_owner_phone if (not strip_financials or allow_own_mob) else None
 
     return VisitResponse(
         id=str(doc["_id"]),
@@ -95,13 +105,17 @@ async def visit_doc_to_response(db, doc: dict, strip_financials: bool = False) -
         external_property_source=doc.get("external_property_source"),
         external_property_id=doc.get("external_property_id"),
         external_property_details=doc.get("external_property_details"),
-        owner_name=doc.get("owner_name"),
+        external_owner_name=doc.get("external_owner_name"),
+        external_owner_phone=visible_owner_phone if is_ext else None,
+        external_furnishing=doc.get("external_furnishing"),
+        owner_name=doc.get("owner_name") or doc.get("external_owner_name"),
         owner_phone=visible_owner_phone,
         unit_number=doc.get("unit_number"),
-        furnishing=doc.get("furnishing"),
+        furnishing=doc.get("furnishing") or doc.get("external_furnishing"),
         area_sqft=doc.get("area_sqft"),
         allow_customer_mobile=allow_cust_mob,
         allow_owner_mobile=allow_own_mob,
+        allow_external_owner_mobile=bool(doc.get("allow_external_owner_mobile", True)),
         outcome=doc.get("outcome"),
         remarks=doc.get("remarks"),
         reschedule_reason=doc.get("reschedule_reason"),
@@ -208,13 +222,17 @@ async def create_visit(
         "external_property_source": payload.external_property_source if is_other_prop else None,
         "external_property_id": payload.external_property_id if is_other_prop else None,
         "external_property_details": payload.external_property_details if is_other_prop else None,
-        "owner_name": (payload.external_property_source if is_other_prop else prop.get("owner_name")),
-        "owner_phone": (None if is_other_prop else prop.get("owner_phone")),
+        "external_owner_name": payload.external_owner_name if is_other_prop else None,
+        "external_owner_phone": payload.external_owner_phone if is_other_prop else None,
+        "external_furnishing": payload.external_furnishing if is_other_prop else None,
+        "owner_name": ((payload.external_owner_name or payload.external_property_source) if is_other_prop else prop.get("owner_name")),
+        "owner_phone": (payload.external_owner_phone if is_other_prop else prop.get("owner_phone")),
         "unit_number": (payload.external_property_id if is_other_prop else prop.get("unit_number")),
-        "furnishing": (None if is_other_prop else prop.get("furnishing")),
+        "furnishing": (payload.external_furnishing if is_other_prop else prop.get("furnishing")),
         "area_sqft": (None if is_other_prop else prop.get("area_sqft")),
-        "allow_customer_mobile": bool(payload.allow_customer_mobile) if is_admin_actor else False,
-        "allow_owner_mobile": bool(payload.allow_owner_mobile) if is_admin_actor else False,
+        "allow_customer_mobile": bool(enquiry.get("allow_customer_mobile", True)),
+        "allow_owner_mobile": (bool(payload.allow_external_owner_mobile) if is_admin_actor else True) if is_other_prop else bool(prop.get("allow_owner_mobile", True)),
+        "allow_external_owner_mobile": (bool(payload.allow_external_owner_mobile) if is_admin_actor else True) if is_other_prop else True,
         "claim_status": claim_status,
         "claimed_by": None,
         "claimed_at": None,
@@ -1223,6 +1241,8 @@ async def update_visit_mobile_visibility(
         update_fields["allow_customer_mobile"] = bool(payload.allow_customer_mobile)
     if payload.allow_owner_mobile is not None:
         update_fields["allow_owner_mobile"] = bool(payload.allow_owner_mobile)
+    if payload.allow_external_owner_mobile is not None:
+        update_fields["allow_external_owner_mobile"] = bool(payload.allow_external_owner_mobile)
 
     await db.visits.update_one({"visit_id": doc["visit_id"]}, {"$set": update_fields})
     updated_doc = await db.visits.find_one({"visit_id": doc["visit_id"]})

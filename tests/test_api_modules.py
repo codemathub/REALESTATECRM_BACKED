@@ -246,10 +246,11 @@ def test_e2e_guardrails_and_isolation():
     import backend.app.api.v1.endpoints.meetings as m_mod
     import backend.app.api.v1.endpoints.deals as d_mod
     import backend.app.api.v1.endpoints.properties as p_mod
+    import backend.app.api.v1.endpoints.enquiries as e_mod
 
     fake_db = _FakeDB()
-    orig_v, orig_m, orig_d, orig_p = v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database
-    v_mod.get_database = m_mod.get_database = d_mod.get_database = p_mod.get_database = lambda: fake_db
+    orig_v, orig_m, orig_d, orig_p, orig_e = v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database, e_mod.get_database
+    v_mod.get_database = m_mod.get_database = d_mod.get_database = p_mod.get_database = e_mod.get_database = lambda: fake_db
 
     client = TestClient(app)
     try:
@@ -380,22 +381,25 @@ def test_e2e_guardrails_and_isolation():
         assert client.post("/api/v1/properties/PROP0001/policy-task", json={"action": "assign", "assigned_to": "u_field", "notes": "Shoot video"}).json()["policy_task_status"] == "PENDING"
         assert client.post("/api/v1/properties/PROP0001/policy-task", json={"action": "complete", "proof": "Uploaded 3 photos + video"}).json()["policy_task_status"] == "COMPLETED"
 
-        # 15. Field Staff Mobile Visibility Toggle (Admin Only): hidden by default, revealed when Admin toggles
-        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]  # Field
-        r_fv = client.get("/api/v1/visits")
-        assert r_fv.status_code == 200
-        v_first = next(x for x in r_fv.json()["items"] if x["visit_id"] == visit_id)
-        assert v_first["customer_phone"] == "" and v_first["owner_phone"] is None
+        # 15. Field Staff Mobile Visibility Inheritance (True by default; Admin toggles on Enquiry & Inventory hide/show on Field Visits)
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]  # Field sees mobiles by default
+        v_def = next(x for x in client.get("/api/v1/visits").json()["items"] if x["visit_id"] == visit_id)
+        assert v_def["customer_phone"] == "9820144320" and v_def["owner_phone"] == fake_db.properties.docs[0]["owner_phone"]
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]  # Exec A blocked (403)
-        assert client.patch(f"/api/v1/visits/{visit_id}/mobile-visibility", json={"allow_customer_mobile": True}).status_code == 403
-        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin enables
-        assert client.patch(f"/api/v1/visits/{visit_id}/mobile-visibility", json={"allow_customer_mobile": True, "allow_owner_mobile": True}).status_code == 200
-        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]  # Field now sees mobiles
-        v_after = next(x for x in client.get("/api/v1/visits").json()["items"] if x["visit_id"] == visit_id)
-        assert v_after["customer_phone"] == "9820144320" and v_after["owner_phone"] == fake_db.properties.docs[0]["owner_phone"]
+        assert client.patch("/api/v1/enquiries/ENQ00001/mobile-visibility", json={"allow_customer_mobile": False}).status_code == 403
+        assert client.patch("/api/v1/properties/PROP0001/mobile-visibility", json={"allow_owner_mobile": False}).status_code == 403
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin unchecks on Enquiry & Inventory
+        assert client.patch("/api/v1/enquiries/ENQ00001/mobile-visibility", json={"allow_customer_mobile": False}).status_code == 200
+        assert client.patch("/api/v1/properties/PROP0001/mobile-visibility", json={"allow_owner_mobile": False}).status_code == 200
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[2]  # Field now masked
+        v_masked = next(x for x in client.get("/api/v1/visits").json()["items"] if x["visit_id"] == visit_id)
+        assert v_masked["customer_phone"] == "" and v_masked["owner_phone"] is None
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin re-enables
+        assert client.patch("/api/v1/enquiries/ENQ00001/mobile-visibility", json={"allow_customer_mobile": True}).status_code == 200
+        assert client.patch("/api/v1/properties/PROP0001/mobile-visibility", json={"allow_owner_mobile": True}).status_code == 200
     finally:
         app.dependency_overrides.clear()
-        v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database = orig_v, orig_m, orig_d, orig_p
+        v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database, e_mod.get_database = orig_v, orig_m, orig_d, orig_p, orig_e
 
 
 if __name__ == "__main__":
