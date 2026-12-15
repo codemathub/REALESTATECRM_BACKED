@@ -430,6 +430,7 @@ async def list_active_announcements(
 
     query = {
         "audience": {"$in": audience_query},
+        "dismissed_by": {"$ne": str(current_user["_id"])},
         "$or": [
             {"expires_at": None},
             {"expires_at": {"$gt": now}},
@@ -452,3 +453,165 @@ async def list_active_announcements(
         )
         for d in docs
     ]
+
+
+from pydantic import BaseModel as _PydanticBase
+
+
+class TaskUpdateRequest(_PydanticBase):
+    title: Optional[str] = None
+    task_type: Optional[str] = None
+    priority: Optional[str] = None
+    assigned_to: Optional[str] = None
+    sla_minutes: Optional[int] = None
+    client_name: Optional[str] = None
+    client_phone: Optional[str] = None
+    property_ref: Optional[str] = None
+    budget: Optional[str] = None
+    property_spec: Optional[str] = None
+    lockbox_tag: Optional[str] = None
+    instructions: Optional[str] = None
+    status: Optional[str] = None
+
+
+class AnnouncementUpdateRequest(_PydanticBase):
+    title: Optional[str] = None
+    body: Optional[str] = None
+    audience: Optional[str] = None
+    priority: Optional[str] = None
+
+
+@router.patch("/announcements/{announcement_id}", response_model=AnnouncementResponse, summary="Update an announcement (Admin / Super Admin)")
+async def update_announcement(
+    announcement_id: str,
+    payload: AnnouncementUpdateRequest,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    if not ObjectId.is_valid(announcement_id):
+        raise HTTPException(status_code=400, detail="Invalid announcement ID")
+    existing = await db.announcements.find_one({"_id": ObjectId(announcement_id)})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Announcement not found")
+
+    updates = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    if "title" in updates and not updates["title"].strip():
+        raise HTTPException(status_code=400, detail="Title cannot be empty")
+    if "body" in updates and not updates["body"].strip():
+        raise HTTPException(status_code=400, detail="Message body cannot be empty")
+
+    updates["updated_at"] = datetime.now(timezone.utc)
+    updated = await db.announcements.find_one_and_update(
+        {"_id": ObjectId(announcement_id)},
+        {"$set": updates},
+        return_document=ReturnDocument.AFTER,
+    )
+    return AnnouncementResponse(
+        id=str(updated["_id"]),
+        title=updated["title"],
+        body=updated["body"],
+        audience=updated.get("audience", "all"),
+        priority=updated.get("priority", "normal"),
+        created_by=str(updated["created_by"]),
+        created_by_name=updated.get("created_by_name"),
+        created_at=updated.get("created_at") or datetime.now(timezone.utc),
+        expires_at=updated.get("expires_at"),
+    )
+
+
+@router.delete("/announcements/{announcement_id}", summary="Delete an announcement (Admin / Super Admin)")
+async def delete_announcement(
+    announcement_id: str,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    if not ObjectId.is_valid(announcement_id):
+        raise HTTPException(status_code=400, detail="Invalid announcement ID")
+    existing = await db.announcements.find_one({"_id": ObjectId(announcement_id)})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Announcement not found")
+    await db.announcements.delete_one({"_id": ObjectId(announcement_id)})
+    await db.notifications.delete_many({"entity_type": "announcement", "entity_id": announcement_id})
+    return {"status": "deleted", "id": announcement_id, "message": "Announcement deleted."}
+
+
+@router.post("/announcements/{announcement_id}/dismiss", summary="Dismiss an announcement for the current user")
+async def dismiss_announcement(
+    announcement_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    db = get_database()
+    if not ObjectId.is_valid(announcement_id):
+        raise HTTPException(status_code=400, detail="Invalid announcement ID")
+    uid = str(current_user["_id"])
+    await db.announcements.update_one(
+        {"_id": ObjectId(announcement_id)},
+        {"$addToSet": {"dismissed_by": uid}},
+    )
+    await db.notifications.update_many(
+        {"user_id": uid, "entity_type": "announcement", "entity_id": announcement_id},
+        {"$set": {"is_read": True}},
+    )
+    return {"status": "dismissed", "id": announcement_id}
+
+
+@router.post("/announcements/dismiss-all", summary="Dismiss all active announcements for the current user")
+async def dismiss_all_announcements(
+    current_user: dict = Depends(get_current_user),
+):
+    db = get_database()
+    uid = str(current_user["_id"])
+    await db.announcements.update_many({}, {"$addToSet": {"dismissed_by": uid}})
+    return {"status": "dismissed_all"}
+
+
+@router.patch("/{task_id}", response_model=TaskResponse, summary="Edit task / directive (Admin / Super Admin)")
+async def update_task(
+    task_id: str,
+    payload: TaskUpdateRequest,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    existing = await get_task_doc(db, task_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    updates = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    if "assigned_to" in updates and ObjectId.is_valid(updates["assigned_to"]):
+        u = await db.users.find_one({"_id": ObjectId(updates["assigned_to"])})
+        if u:
+            updates["assigned_to_name"] = u.get("full_name") or u.get("email")
+    if "sla_minutes" in updates and updates["sla_minutes"]:
+        base_dt = existing.get("created_at") or datetime.now(timezone.utc)
+        updates["sla_deadline"] = base_dt + timedelta(minutes=int(updates["sla_minutes"]))
+    updates["updated_at"] = datetime.now(timezone.utc)
+
+    updated = await db.tasks.find_one_and_update(
+        {"_id": existing["_id"]},
+        {"$set": updates},
+        return_document=ReturnDocument.AFTER,
+    )
+    return await task_doc_to_response(db, updated)
+
+
+@router.delete("/{task_id}", summary="Delete task / directive (Admin / Super Admin)")
+async def delete_task(
+    task_id: str,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    existing = await get_task_doc(db, task_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Task not found")
+    await db.tasks.delete_one({"_id": existing["_id"]})
+    await db.activity_events.insert_one({
+        "entity_type": "task",
+        "entity_id": existing.get("task_id") or str(existing["_id"]),
+        "event_type": "task.deleted",
+        "actor_id": str(current_user["_id"]),
+        "actor_name": current_user.get("full_name") or current_user.get("email") or "Admin",
+        "actor_role": current_user.get("role", "admin"),
+        "details": {"title": existing.get("title"), "message": f"Deleted task '{existing.get('title')}'"},
+        "created_at": datetime.now(timezone.utc),
+    })
+    return {"status": "deleted", "task_id": existing.get("task_id") or str(existing["_id"])}

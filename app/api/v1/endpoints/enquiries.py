@@ -40,13 +40,14 @@ def enquiry_doc_to_response(doc: dict) -> EnquiryResponse:
     return EnquiryResponse(
         id=str(doc["_id"]),
         enquiry_id=doc["enquiry_id"],
-        customer_id=doc["customer_id"],
+        customer_id=doc.get("customer_id"),
         customer_name=doc.get("customer_name", "Unknown"),
         customer_phone=doc.get("customer_phone", ""),
         customer_phone_normalized=doc.get("customer_phone_normalized", ""),
         customer_type=doc.get("customer_type", "tenant"),
         transaction_type=doc.get("transaction_type", "rent"),
         looking_for=doc.get("looking_for", ""),
+        configurations=doc.get("configurations") or ([s.strip() for s in str(doc.get("looking_for", "")).split(",") if s.strip()] if doc.get("looking_for") else []),
         preferred_locations=doc.get("preferred_locations", []),
         preferred_societies=doc.get("preferred_societies", []),
         budget_min=float(doc.get("budget_min", 0.0)),
@@ -54,7 +55,11 @@ def enquiry_doc_to_response(doc: dict) -> EnquiryResponse:
         maintenance_preference=doc.get("maintenance_preference", "included"),
         tenant_type=doc.get("tenant_type", "Family"),
         furnishing=doc.get("furnishing"),
+        furnishing_preferences=doc.get("furnishing_preferences") or ([s.strip() for s in str(doc.get("furnishing", "")).split(",") if s.strip()] if doc.get("furnishing") else []),
         move_in_date=doc.get("move_in_date"),
+        move_in_by=doc.get("move_in_by") or doc.get("move_in_date"),
+        has_active_meeting=bool(doc.get("has_active_meeting", False)),
+        active_meeting_count=int(doc.get("active_meeting_count", 0)),
         priority=doc.get("priority", "urgent"),
         lead_source=doc.get("lead_source"),
         lead_source_other=doc.get("lead_source_other"),
@@ -137,15 +142,32 @@ async def list_enquiries(
     if customer_id:
         query["customer_id"] = customer_id
     if transaction_type:
-        query["transaction_type"] = transaction_type
+        tt_vals = [t.strip().lower() for t in transaction_type.split(",") if t.strip()]
+        query["transaction_type"] = {"$in": tt_vals} if len(tt_vals) > 1 else tt_vals[0]
     if looking_for:
-        query["looking_for"] = looking_for
+        lf_vals = [v.strip() for v in looking_for.split(",") if v.strip()]
+        if len(lf_vals) == 1:
+            escaped_lf = re.escape(lf_vals[0])
+            query.setdefault("$and", []).append({
+                "$or": [
+                    {"looking_for": {"$regex": escaped_lf, "$options": "i"}},
+                    {"configurations": {"$in": [lf_vals[0]]}},
+                ]
+            })
+        elif len(lf_vals) > 1:
+            lf_ors = []
+            for v in lf_vals:
+                lf_ors.append({"looking_for": {"$regex": re.escape(v), "$options": "i"}})
+                lf_ors.append({"configurations": {"$in": [v]}})
+            query.setdefault("$and", []).append({"$or": lf_ors})
     if status:
-        query["status"] = status
+        st_vals = [s.strip() for s in status.split(",") if s.strip()]
+        query["status"] = {"$in": st_vals} if len(st_vals) > 1 else st_vals[0]
     elif active_only:
         query["status"] = {"$nin": ["deal_closed", "aborted", "cancelled", "lost", "archived"]}
     if priority:
-        query["priority"] = priority
+        pr_vals = [p.strip().lower() for p in priority.split(",") if p.strip()]
+        query["priority"] = {"$in": pr_vals} if len(pr_vals) > 1 else pr_vals[0]
 
     if min_budget is not None or max_budget is not None:
         if min_budget is not None and max_budget is not None:
@@ -174,6 +196,29 @@ async def list_enquiries(
     total = await db.enquiries.count_documents(query)
     cursor = db.enquiries.find(query).sort([("created_at", -1)]).skip(skip).limit(limit)
     items_docs = await cursor.to_list(length=limit)
+
+    # Recompute live active meeting counts so deleted/cancelled meetings never leave stale indicators
+    enq_ids = [d["enquiry_id"] for d in items_docs if d.get("enquiry_id")]
+    if enq_ids:
+        active_meetings = await db.meetings.find({
+            "enquiry_id": {"$in": enq_ids},
+            "status": {"$in": ["scheduled", "confirmed", "rescheduled", "meeting_followup"]},
+        }).to_list(length=500)
+        m_counts: dict = {}
+        for m in active_meetings:
+            eid = m.get("enquiry_id")
+            if eid:
+                m_counts[eid] = m_counts.get(eid, 0) + 1
+        for d in items_docs:
+            cnt = m_counts.get(d.get("enquiry_id"), 0)
+            d["active_meeting_count"] = cnt
+            d["has_active_meeting"] = cnt > 0
+            if cnt == 0 and d.get("status") == "meeting_scheduled":
+                d["status"] = "follow_up"
+                await db.enquiries.update_one(
+                    {"enquiry_id": d["enquiry_id"], "status": "meeting_scheduled"},
+                    {"$set": {"status": "follow_up", "has_active_meeting": False, "active_meeting_count": 0}},
+                )
 
     return EnquiryListResponse(
         items=[enquiry_doc_to_response(d) for d in items_docs],
@@ -294,6 +339,15 @@ async def create_enquiry(
     return enquiry_doc_to_response(doc)
 
 
+def _can_executive_access_enquiry(doc: dict, user_id_str: str) -> bool:
+    claimed_by = str(doc.get("claimed_by") or "")
+    assigned_to = str(doc.get("assigned_to") or "")
+    resp_emp = str(doc.get("responsible_employee_id") or "")
+    if not claimed_by and not assigned_to and not resp_emp:
+        return True
+    return user_id_str in (claimed_by, assigned_to, resp_emp)
+
+
 @router.get("/{enquiry_id}", response_model=EnquiryResponse)
 async def get_enquiry(
     enquiry_id: str,
@@ -301,9 +355,36 @@ async def get_enquiry(
 ):
     """Retrieve details of a single enquiry record."""
     db = get_database()
+    role = (current_user.get("role") or "executive").lower()
+    if role == "field_executive":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot access enquiry details.")
     doc = await get_enquiry_doc(db, enquiry_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
+    if role == "executive" and not _can_executive_access_enquiry(doc, str(current_user["_id"])):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This enquiry is assigned to another executive.")
+    active_m_cnt = await db.meetings.count_documents({
+        "enquiry_id": doc["enquiry_id"],
+        "status": {"$in": ["scheduled", "confirmed", "rescheduled", "meeting_followup"]},
+    })
+    doc["active_meeting_count"] = active_m_cnt
+    doc["has_active_meeting"] = active_m_cnt > 0
+    if active_m_cnt == 0 and doc.get("status") == "meeting_scheduled":
+        doc["status"] = "follow_up"
+    if current_user.get("role") in ("admin", "super_admin"):
+        try:
+            await log_activity(
+                db=db,
+                event_type="enquiry.viewed",
+                entity_type="enquiry",
+                entity_id=doc["enquiry_id"],
+                actor_id=str(current_user["_id"]),
+                actor_name=current_user.get("full_name") or current_user.get("email") or "Admin",
+                actor_role=current_user.get("role", "admin"),
+                details={"message": f"Viewed enquiry {doc['enquiry_id']}"},
+            )
+        except Exception:
+            pass
     return enquiry_doc_to_response(doc)
 
 
@@ -489,9 +570,14 @@ async def change_enquiry_status(
 ):
     """Change enquiry status (e.g. to deal_closed, aborted with reason, etc.)."""
     db = get_database()
+    role = (current_user.get("role") or "executive").lower()
+    if role == "field_executive":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot modify enquiry status.")
     doc = await get_enquiry_doc(db, enquiry_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
+    if role == "executive" and not _can_executive_access_enquiry(doc, str(current_user["_id"])):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This enquiry is assigned to another executive.")
 
     now = datetime.now(timezone.utc)
     update_doc: dict = {
@@ -501,10 +587,23 @@ async def change_enquiry_status(
     }
     if status_in.status == "aborted":
         update_doc["abort_reason"] = status_in.reason or "No reason specified"
+    if status_in.status in ("not_interested", "aborted"):
+        update_doc["customer_id"] = None
     if status_in.notes:
         update_doc["notes"] = f"{doc.get('notes', '')}\n[{status_in.status.upper()}]: {status_in.notes}".strip()
 
     await db.enquiries.update_one({"enquiry_id": doc["enquiry_id"]}, {"$set": update_doc})
+    if status_in.status in ("not_interested", "aborted") and doc.get("customer_id"):
+        await log_activity(
+            db=db,
+            event_type="customer_id.removed",
+            entity_type="enquiry",
+            entity_id=doc["enquiry_id"],
+            actor_id=str(current_user["_id"]),
+            actor_name=current_user.get("full_name") or current_user.get("email") or "Staff",
+            actor_role=current_user.get("role", ""),
+            details={"removed_customer_id": doc.get("customer_id"), "reason": status_in.status, "message": f"Customer ID {doc.get('customer_id')} removed ({status_in.status})"},
+        )
     updated = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]})
 
     await log_activity(
@@ -756,6 +855,7 @@ async def abort_enquiry(
 
     update_fields = {
         "status": "aborted",
+        "customer_id": None,
         "abort_reason": payload.reason.strip(),
         "final_remarks": payload.final_remarks,
         "aborted_at": now,
@@ -764,6 +864,17 @@ async def abort_enquiry(
     }
 
     await db.enquiries.update_one({"enquiry_id": enquiry["enquiry_id"]}, {"$set": update_fields})
+    if enquiry.get("customer_id"):
+        await log_activity(
+            db=db,
+            event_type="customer_id.removed",
+            entity_type="enquiry",
+            entity_id=enquiry["enquiry_id"],
+            actor_id=str(current_user["_id"]),
+            actor_name=current_user.get("full_name") or current_user.get("email") or "Staff",
+            actor_role=current_user.get("role", ""),
+            details={"removed_customer_id": enquiry.get("customer_id"), "reason": payload.reason.strip(), "message": f"Customer ID {enquiry.get('customer_id')} removed on enquiry abort"},
+        )
     updated = await db.enquiries.find_one({"enquiry_id": enquiry["enquiry_id"]})
 
     # If linked visit_id provided, update visit outcome
@@ -847,9 +958,14 @@ async def get_enquiry_timeline(
     Status changes, site visits, follow-up calls, notes, and deal progress.
     """
     db = get_database()
+    role = (current_user.get("role") or "executive").lower()
+    if role == "field_executive":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot access enquiry timeline.")
     doc = await get_enquiry_doc(db, enquiry_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
+    if role == "executive" and not _can_executive_access_enquiry(doc, str(current_user["_id"])):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This enquiry is assigned to another executive.")
 
     # Pre-fetch users to resolve real human names (never generic "Field Executive" or "Staff Member")
     users_list = await db.users.find({}).to_list(200)

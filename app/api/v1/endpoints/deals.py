@@ -27,7 +27,7 @@ def serialize_deal(doc: Dict[str, Any]) -> DealResponse:
         id=str(doc["_id"]),
         deal_id=doc["deal_id"],
         enquiry_id=doc["enquiry_id"],
-        customer_id=doc["customer_id"],
+        customer_id=doc.get("customer_id"),
         customer_name=doc.get("customer_name", "Customer"),
         customer_phone=doc.get("customer_phone"),
         property_id=doc["property_id"],
@@ -357,6 +357,7 @@ async def void_deal_tenure(
         {
             "$set": {
                 "deal_stage": "voided",
+                "customer_id": None,
                 "void_reason": payload.reason.strip(),
                 "void_type": payload.void_type,
                 "voided_at": now,
@@ -364,6 +365,22 @@ async def void_deal_tenure(
             }
         },
     )
+    if deal.get("enquiry_id"):
+        await db.enquiries.update_one(
+            {"enquiry_id": deal["enquiry_id"]},
+            {"$set": {"customer_id": None, "updated_at": now}},
+        )
+    if deal.get("customer_id"):
+        await log_activity(
+            db=db,
+            event_type="customer_id.removed",
+            entity_type="deal",
+            entity_id=deal["deal_id"],
+            actor_id=actor_id,
+            actor_name=actor_name,
+            actor_role=actor_role,
+            details={"removed_customer_id": deal.get("customer_id"), "reason": "Deal Voided", "message": f"Customer ID {deal.get('customer_id')} removed after deal void"},
+        )
 
     # Re-open property back to available
     if deal.get("property_id") and deal["property_id"] != "OTHER":
@@ -478,6 +495,7 @@ async def decide_deal_abort(
             {
                 "$set": {
                     "deal_stage": "aborted",
+                    "customer_id": None,
                     "abort_request_status": "approved",
                     "abort_decided_by": actor_name,
                     "abort_decided_at": now,
@@ -486,6 +504,22 @@ async def decide_deal_abort(
                 }
             },
         )
+        if deal.get("enquiry_id"):
+            await db.enquiries.update_one(
+                {"enquiry_id": deal["enquiry_id"]},
+                {"$set": {"customer_id": None, "updated_at": now}},
+            )
+        if deal.get("customer_id"):
+            await log_activity(
+                db=db,
+                event_type="customer_id.removed",
+                entity_type="deal",
+                entity_id=deal["deal_id"],
+                actor_id=actor_id,
+                actor_name=actor_name,
+                actor_role=current_user.get("role", "admin"),
+                details={"removed_customer_id": deal.get("customer_id"), "reason": "Deal Aborted", "message": f"Customer ID {deal.get('customer_id')} removed after deal abort"},
+            )
         if deal.get("property_id") and deal["property_id"] != "OTHER":
             await db.properties.update_one(
                 {"property_id": deal["property_id"]},
@@ -532,6 +566,130 @@ async def delete_deal(
         details={"deal_id": deal["deal_id"], "enquiry_id": deal.get("enquiry_id"), "property_id": deal.get("property_id")},
     )
     return {"message": f"Deal {deal['deal_id']} deleted", "id": deal["deal_id"]}
+
+
+from pydantic import BaseModel as _DealPydanticBase
+
+
+class DealAdminUpdateRequest(_DealPydanticBase):
+    deal_stage: Optional[str] = None
+    deal_amount: Optional[float] = None
+    owner_ask: Optional[float] = None
+    customer_says: Optional[float] = None
+    final_price: Optional[float] = None
+    broker_other_details: Optional[str] = None
+    notes: Optional[str] = None
+    token_amount: Optional[float] = None
+    token_status: Optional[str] = None
+    token_notes: Optional[str] = None
+
+
+class AbortRequestUpdatePayload(_DealPydanticBase):
+    reason: Optional[str] = None
+    status: Optional[str] = None
+    admin_notes: Optional[str] = None
+
+
+@router.patch("/{deal_id}", response_model=DealResponse, summary="Edit deal details/stage (Admin / Super Admin)")
+async def update_deal_admin(
+    deal_id: str,
+    payload: DealAdminUpdateRequest,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    canonical_id = deal_id.strip().upper()
+    deal = await db.deals.find_one({"deal_id": canonical_id})
+    if not deal:
+        raise HTTPException(status_code=404, detail="Deal not found")
+
+    updates = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    if not updates:
+        return serialize_deal(deal)
+
+    now = datetime.now(timezone.utc)
+    updates["updated_at"] = now
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"
+
+    await db.deals.update_one({"_id": deal["_id"]}, {"$set": updates})
+    await log_activity(
+        db=db,
+        entity_type="deal",
+        entity_id=canonical_id,
+        event_type="deal.updated",
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=current_user.get("role", "admin"),
+        details={"updated_fields": list(updates.keys()), "message": f"Updated deal details ({', '.join(updates.keys())})"},
+    )
+    updated = await db.deals.find_one({"_id": deal["_id"]})
+    return serialize_deal(updated)
+
+
+@router.patch("/{deal_id}/abort-request", response_model=DealResponse, summary="Edit abort request (Super Admin / Admin)")
+async def update_abort_request(
+    deal_id: str,
+    payload: AbortRequestUpdatePayload,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    canonical_id = deal_id.strip().upper()
+    deal = await db.deals.find_one({"deal_id": canonical_id})
+    if not deal:
+        raise HTTPException(status_code=404, detail="Deal not found")
+    abort_req = dict(deal.get("abort_request") or {})
+    if payload.reason is not None:
+        abort_req["reason"] = payload.reason.strip()
+    if payload.status is not None:
+        abort_req["status"] = payload.status.strip()
+    if payload.admin_notes is not None:
+        abort_req["admin_notes"] = payload.admin_notes.strip()
+    abort_req["updated_at"] = datetime.now(timezone.utc)
+
+    await db.deals.update_one(
+        {"_id": deal["_id"]},
+        {"$set": {"abort_request": abort_req, "updated_at": datetime.now(timezone.utc)}},
+    )
+    await log_activity(
+        db=db,
+        entity_type="deal",
+        entity_id=canonical_id,
+        event_type="deal.abort_request_updated",
+        actor_id=str(current_user["_id"]),
+        actor_name=current_user.get("full_name") or current_user.get("email") or "Admin",
+        actor_role=current_user.get("role", "admin"),
+        details={"message": f"Updated abort request for {canonical_id}"},
+    )
+    updated = await db.deals.find_one({"_id": deal["_id"]})
+    return serialize_deal(updated)
+
+
+@router.delete("/{deal_id}/abort-request", response_model=DealResponse, summary="Delete abort request (Super Admin / Admin)")
+async def delete_abort_request(
+    deal_id: str,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    canonical_id = deal_id.strip().upper()
+    deal = await db.deals.find_one({"deal_id": canonical_id})
+    if not deal:
+        raise HTTPException(status_code=404, detail="Deal not found")
+    await db.deals.update_one(
+        {"_id": deal["_id"]},
+        {"$set": {"abort_request": None, "updated_at": datetime.now(timezone.utc)}},
+    )
+    await log_activity(
+        db=db,
+        entity_type="deal",
+        entity_id=canonical_id,
+        event_type="deal.abort_request_deleted",
+        actor_id=str(current_user["_id"]),
+        actor_name=current_user.get("full_name") or current_user.get("email") or "Admin",
+        actor_role=current_user.get("role", "admin"),
+        details={"message": f"Deleted abort request for {canonical_id}"},
+    )
+    updated = await db.deals.find_one({"_id": deal["_id"]})
+    return serialize_deal(updated)
 
 
 @router.get("/{deal_id}/timeline", summary="Individual deal timeline with actor names and notes")

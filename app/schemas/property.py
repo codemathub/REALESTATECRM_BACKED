@@ -13,7 +13,9 @@ class AdditionalCharge(BaseModel):
 class PropertyBase(BaseModel):
     transaction_type: Literal["rent", "sale"] = "rent"
     property_type: str = Field(..., min_length=1, description="e.g. 2 BHK, 3 BHK, Villa")
+    property_types: List[str] = Field(default_factory=list)
     bhk: Optional[str] = None
+    floor: Optional[str] = None
     additional_rooms: List[str] = Field(default_factory=list)
     society_id: str = Field(..., min_length=1, description="Unique Society ID e.g. SOC0001")
     location: str = Field(..., min_length=1)
@@ -41,6 +43,7 @@ class PropertyBase(BaseModel):
     # Physical Specs, Furnishing, Source & Brokerage
     area_sqft: Optional[float] = Field(None, ge=0)
     furnishing: Optional[str] = None
+    furnishing_options: List[str] = Field(default_factory=list)
     referred_by: Optional[str] = None
     generated_via: Optional[str] = None
     generated_via_other: Optional[Dict[str, Optional[str]]] = None
@@ -90,7 +93,9 @@ class PropertyCreate(PropertyBase):
 class PropertyUpdate(BaseModel):
     transaction_type: Optional[Literal["rent", "sale"]] = None
     property_type: Optional[str] = None
+    property_types: Optional[List[str]] = None
     bhk: Optional[str] = None
+    floor: Optional[str] = None
     additional_rooms: Optional[List[str]] = None
     society_id: Optional[str] = None
     location: Optional[str] = None
@@ -109,6 +114,7 @@ class PropertyUpdate(BaseModel):
     notes: Optional[str] = None
     area_sqft: Optional[float] = Field(None, ge=0)
     furnishing: Optional[str] = None
+    furnishing_options: Optional[List[str]] = None
     referred_by: Optional[str] = None
     generated_via: Optional[str] = None
     generated_via_other: Optional[Dict[str, Optional[str]]] = None

@@ -183,3 +183,61 @@ async def toggle_society_status(
         "is_active": new_status,
         "message": f"Society '{society['name']}' is now {'active' if new_status else 'deactivated'}.",
     }
+
+
+from pydantic import BaseModel as _SocPydanticBase
+
+
+class SocietyUpdate(_SocPydanticBase):
+    name: Optional[str] = None
+    location: Optional[str] = None
+    is_active: Optional[bool] = None
+
+
+@router.patch("/{society_id}", response_model=SocietyResponse, summary="Update a society (Super Admin / Admin)")
+async def update_society(
+    society_id: str,
+    payload: SocietyUpdate,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    query = {"society_id": society_id}
+    if ObjectId.is_valid(society_id):
+        query = {"$or": [{"society_id": society_id}, {"_id": ObjectId(society_id)}]}
+    existing = await db.societies.find_one(query)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Society not found")
+
+    updates = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    if "name" in updates:
+        updates["name"] = updates["name"].strip()
+        if not updates["name"]:
+            raise HTTPException(status_code=400, detail="Society name cannot be empty")
+    updates["updated_at"] = datetime.now(timezone.utc)
+
+    await db.societies.update_one({"_id": existing["_id"]}, {"$set": updates})
+    updated = await db.societies.find_one({"_id": existing["_id"]})
+    return SocietyResponse(
+        id=str(updated["_id"]),
+        society_id=updated["society_id"],
+        name=updated["name"],
+        location=updated.get("location"),
+        is_active=updated.get("is_active", True),
+        created_at=updated.get("created_at") or datetime.now(timezone.utc),
+    )
+
+
+@router.delete("/{society_id}", summary="Delete a society (Super Admin / Admin)")
+async def delete_society(
+    society_id: str,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    query = {"society_id": society_id}
+    if ObjectId.is_valid(society_id):
+        query = {"$or": [{"society_id": society_id}, {"_id": ObjectId(society_id)}]}
+    existing = await db.societies.find_one(query)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Society not found")
+    await db.societies.delete_one({"_id": existing["_id"]})
+    return {"status": "deleted", "society_id": existing.get("society_id"), "message": f"Deleted society '{existing.get('name')}'"}

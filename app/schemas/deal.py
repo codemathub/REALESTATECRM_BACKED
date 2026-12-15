@@ -101,7 +101,7 @@ class DealResponse(BaseModel):
     id: str
     deal_id: str = Field(..., description="e.g. DEA00001")
     enquiry_id: str
-    customer_id: str
+    customer_id: Optional[str] = None
     customer_name: str
     customer_phone: Optional[str] = None
     property_id: str

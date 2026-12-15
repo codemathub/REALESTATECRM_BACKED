@@ -36,7 +36,10 @@ class _FakeCursor:
 
 def _match(doc, q):
     for k, v in q.items():
-        if k == "$or":
+        if k == "$and":
+            if not all(_match(doc, sub) for sub in v):
+                return False
+        elif k == "$or":
             if not any(_match(doc, sub) for sub in v):
                 return False
         elif isinstance(v, dict):
@@ -397,6 +400,54 @@ def test_e2e_guardrails_and_isolation():
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin re-enables
         assert client.patch("/api/v1/enquiries/ENQ00001/mobile-visibility", json={"allow_customer_mobile": True}).status_code == 200
         assert client.patch("/api/v1/properties/PROP0001/mobile-visibility", json={"allow_owner_mobile": True}).status_code == 200
+
+        # 16. Meeting Delete clears Enquiry meeting_scheduled + customer_id removed on not_interested
+        fake_db.enquiries.docs[0]["status"] = "meeting_scheduled"
+        fake_db.enquiries.docs[0]["customer_id"] = "CUS00001"
+        r_m2 = client.post("/api/v1/meetings", json={
+            "enquiry_id": "ENQ00001",
+            "property_id": "PROP0001",
+            "scheduled_at": (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(),
+            "notes": "Test delete sync",
+        })
+        assert r_m2.status_code == 201
+        m2_id = r_m2.json()["id"]
+        assert client.delete(f"/api/v1/meetings/{m2_id}").status_code == 200
+        enq_after_del = client.get("/api/v1/enquiries/ENQ00001").json()
+        assert enq_after_del["has_active_meeting"] is False
+        assert enq_after_del["status"] != "meeting_scheduled"
+        # Marking enquiry not_interested removes customer_id cleanly
+        r_ni = client.post("/api/v1/enquiries/ENQ00001/status", json={"status": "not_interested", "reason": "Budget mismatch"})
+        assert r_ni.status_code == 200 and r_ni.json()["customer_id"] is None
+
+        # 17. Strict Executive Isolation: Exec B cannot see or reschedule Exec A's meeting or visit (403)
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]  # Exec A
+        fake_db.enquiries.docs[0]["status"] = "follow_up"
+        fake_db.enquiries.docs[0]["claimed_by"] = "u_exec_a"
+        fake_db.enquiries.docs[0]["assigned_to"] = "u_exec_a"
+        r_ma = client.post("/api/v1/meetings", json={
+            "enquiry_id": "ENQ00001",
+            "property_id": "PROP0001",
+            "scheduled_at": (datetime.now(timezone.utc) + timedelta(hours=6)).isoformat(),
+            "notes": "Exec A private meeting",
+        })
+        assert r_ma.status_code == 201
+        ma_id = r_ma.json()["id"]
+
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[1]  # Exec B (Bhanu)
+        exec_b_meetings = client.get("/api/v1/meetings").json()["items"]
+        assert all(m["id"] != ma_id for m in exec_b_meetings), "Exec B must not see Exec A's meeting"
+        r_resch_m = client.post(f"/api/v1/meetings/{ma_id}/reschedule", json={
+            "scheduled_at": (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat(),
+            "reason": "Unauthorized reschedule attempt",
+        })
+        assert r_resch_m.status_code == 403
+        r_resch_v = client.post(f"/api/v1/visits/{visit_id}/reschedule", json={
+            "new_scheduled_at": (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat(),
+            "reason": "Unauthorized visit reschedule attempt",
+        })
+        assert r_resch_v.status_code == 403
+        assert client.get("/api/v1/enquiries/ENQ00001").status_code == 403
     finally:
         app.dependency_overrides.clear()
         v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database, e_mod.get_database = orig_v, orig_m, orig_d, orig_p, orig_e

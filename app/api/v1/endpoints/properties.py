@@ -99,7 +99,9 @@ def property_doc_to_response(doc: dict) -> PropertyResponse:
         display_prop_id=f"{soc_id} / {prop_id}" if soc_id else prop_id,
         transaction_type=doc.get("transaction_type", "rent"),
         property_type=doc["property_type"],
+        property_types=doc.get("property_types") or ([s.strip() for s in str(doc.get("property_type", "")).split(",") if s.strip()] if doc.get("property_type") else []),
         bhk=doc.get("bhk"),
+        floor=doc.get("floor"),
         additional_rooms=doc.get("additional_rooms", []),
         society_id=soc_id,
         society_name=doc.get("society_name", ""),
@@ -122,6 +124,7 @@ def property_doc_to_response(doc: dict) -> PropertyResponse:
         notes=doc.get("notes"),
         area_sqft=float(doc["area_sqft"]) if doc.get("area_sqft") is not None else None,
         furnishing=doc.get("furnishing"),
+        furnishing_options=doc.get("furnishing_options") or ([s.strip() for s in str(doc.get("furnishing", "")).split(",") if s.strip()] if doc.get("furnishing") else []),
         referred_by=doc.get("referred_by"),
         generated_via=doc.get("generated_via"),
         generated_via_other=doc.get("generated_via_other"),
@@ -432,6 +435,20 @@ async def get_property(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Property '{property_id}' not found.",
         )
+    if current_user.get("role") in ("admin", "super_admin"):
+        try:
+            await log_activity(
+                db=db,
+                event_type="property.viewed",
+                entity_type="property",
+                entity_id=doc["property_id"],
+                actor_id=str(current_user["_id"]),
+                actor_name=current_user.get("full_name") or current_user.get("email") or "Admin",
+                actor_role=current_user.get("role", "admin"),
+                details={"message": f"Viewed property {doc['property_id']}"},
+            )
+        except Exception:
+            pass
     return property_doc_to_response(doc)
 
 
@@ -704,7 +721,7 @@ async def get_property_timeline(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Property '{property_id}' not found.")
     pid = doc["property_id"]
 
-    # Collect all activity events for this property + linked visits & meetings
+    # Collect all activity events for this property + linked visits, follow-ups, notes & meetings
     events = []
     has_created_event = False
     act_cursor = db.activity_events.find({"entity_type": "property", "entity_id": pid}).sort("created_at", -1).limit(100)
@@ -713,12 +730,24 @@ async def get_property_timeline(
         if ev_type == "property.created":
             has_created_event = True
         ts = ensure_utc(a.get("created_at"))
+        det = a.get("details") or {}
+        simple_title = (
+            "Inventory Added" if ev_type == "property.created"
+            else "Inventory Updated" if ev_type == "property.updated"
+            else "Property Verified" if ev_type == "property.verified"
+            else "Verification Updated" if ev_type == "property.verification_updated"
+            else "Verification Reverted by Admin" if ev_type == "property.verification_reverted"
+            else "15-Day Policy Updated" if ev_type.startswith("policy.")
+            else "Owner Note Added" if ev_type == "property.note_added"
+            else ev_type.replace(".", " — ").replace("_", " ").title()
+        )
         events.append({
             "id": str(a["_id"]),
             "event_type": ev_type,
+            "title": simple_title,
             "actor_name": a.get("actor_name") or a.get("actor_role", "System"),
             "actor_role": a.get("actor_role", "system"),
-            "details": a.get("details") or {},
+            "details": det,
             "timestamp": ts.isoformat() if ts else None,
         })
 
@@ -727,48 +756,96 @@ async def get_property_timeline(
         events.append({
             "id": f"prop-created-{pid}",
             "event_type": "property.created",
+            "title": "Inventory Added",
             "actor_name": doc.get("created_by_name") or "Admin",
             "actor_role": "admin",
-            "details": {"message": f"Inventory {pid} created ({doc.get('society_name') or doc.get('location') or 'Property'})"},
+            "details": {"message": f"Added {doc.get('property_type', 'property')} in {doc.get('society_name') or doc.get('location') or pid}" + (f" (Floor: {doc.get('floor')})" if doc.get("floor") else "")},
             "timestamp": ts.isoformat() if ts else None,
         })
 
-    # Also include visits & meetings linked to this property
-    v_cursor = db.visits.find({"property_id": pid}).sort("created_at", -1).limit(50)
+    # Include saved owner/property notes if present
+    if doc.get("notes"):
+        ts = ensure_utc(doc.get("updated_at") or doc.get("created_at"))
+        events.append({
+            "id": f"prop-notes-{pid}",
+            "event_type": "property.notes",
+            "title": "Property & Owner Notes",
+            "actor_name": doc.get("created_by_name") or "Staff",
+            "actor_role": "staff",
+            "details": {"message": str(doc.get("notes"))},
+            "timestamp": ts.isoformat() if ts else None,
+        })
+
+    # Include all follow-ups linked to this property (customer or owner callbacks)
+    fu_cursor = db.followups.find({
+        "$or": [{"property_id": pid}, {"customer_id": f"OWNER-{pid}"}]
+    }).sort("created_at", -1).limit(50)
+    for f in await fu_cursor.to_list(length=50):
+        ts = ensure_utc(f.get("completed_at") or f.get("scheduled_at") or f.get("created_at"))
+        fu_status = str(f.get("status") or "scheduled").replace("_", " ").title()
+        cust_label = f.get("customer_name") or "Owner"
+        fu_msg = f"Follow-up ({fu_status}) with {cust_label}"
+        if f.get("remarks") or f.get("notes"):
+            fu_msg += f" — {f.get('remarks') or f.get('notes')}"
+        events.append({
+            "id": f"followup-{f['_id']}",
+            "event_type": f"followup.{f.get('status', 'scheduled')}",
+            "title": f"Follow-Up ({fu_status})",
+            "actor_name": f.get("responsible_name") or f.get("created_by_name") or "Staff",
+            "actor_role": "executive",
+            "details": {"message": fu_msg, "notes": f.get("remarks") or f.get("notes")},
+            "timestamp": ts.isoformat() if ts else None,
+        })
+
+    # Include all visits & customers scheduled for this property
+    v_cursor = db.visits.find({"property_id": pid}).sort("scheduled_at", -1).limit(50)
     for v in await v_cursor.to_list(length=50):
-        ts = ensure_utc(v.get("created_at"))
+        ts = ensure_utc(v.get("scheduled_at") or v.get("created_at"))
+        cust = v.get("customer_name") or v.get("enquiry_id") or "Customer"
+        v_status = str(v.get("status") or "scheduled").replace("_", " ").title()
+        msg_parts = [f"Visit for {cust} ({v_status})"]
+        if v.get("outcome"):
+            msg_parts.append(f"Outcome: {v['outcome']}")
+        if v.get("remarks"):
+            msg_parts.append(f"Notes: {v['remarks']}")
+        if v.get("reschedule_reason"):
+            msg_parts.append(f"Reschedule Reason: {v['reschedule_reason']}")
         events.append({
             "id": f"visit-{v['_id']}",
             "event_type": f"visit.{v.get('status', 'scheduled')}",
+            "title": f"Site Visit — {cust} ({v_status})",
             "actor_name": v.get("assigned_to_name") or v.get("assigned_name") or v.get("scheduled_by_name") or v.get("created_by_name") or "Staff",
             "actor_role": "field_executive",
             "details": {
                 "visit_id": v.get("visit_id"),
-                "customer_name": v.get("customer_name"),
+                "customer_name": cust,
                 "status": v.get("status"),
                 "outcome": v.get("outcome"),
                 "remarks": v.get("remarks"),
                 "reschedule_reason": v.get("reschedule_reason"),
-                "message": f"Visit {v.get('visit_id')} ({v.get('status', 'scheduled')}) for {v.get('customer_name') or v.get('enquiry_id')}",
+                "message": " • ".join(msg_parts),
             },
             "timestamp": ts.isoformat() if ts else None,
         })
 
-    m_cursor = db.meetings.find({"property_id": pid}).sort("created_at", -1).limit(50)
+    m_cursor = db.meetings.find({"property_id": pid}).sort("scheduled_at", -1).limit(50)
     for m in await m_cursor.to_list(length=50):
-        ts = ensure_utc(m.get("created_at"))
+        ts = ensure_utc(m.get("scheduled_at") or m.get("created_at"))
+        cust = m.get("customer_name") or m.get("enquiry_id") or "Customer"
+        m_status = str(m.get("status") or "scheduled").replace("_", " ").title()
         events.append({
             "id": f"meeting-{m['_id']}",
             "event_type": f"meeting.{m.get('status', 'scheduled')}",
+            "title": f"Meeting — {cust} ({m_status})",
             "actor_name": m.get("completed_by_name") or m.get("responsible_user_name") or m.get("scheduled_by_name") or "Executive",
             "actor_role": "executive",
             "details": {
                 "meeting_id": m.get("id") or m.get("meeting_id"),
-                "customer_name": m.get("customer_name"),
+                "customer_name": cust,
                 "status": m.get("status"),
                 "notes": m.get("notes") or m.get("field_notes"),
                 "failure_reason": m.get("outcome_reason") or m.get("failure_reason"),
-                "message": f"Meeting {m.get('id') or m.get('meeting_id')} ({m.get('status', 'scheduled')}) for {m.get('customer_name') or m.get('enquiry_id')}",
+                "message": f"Meeting with {cust} ({m_status})" + (f" — {m.get('notes') or m.get('field_notes')}" if (m.get("notes") or m.get("field_notes")) else ""),
             },
             "timestamp": ts.isoformat() if ts else None,
         })

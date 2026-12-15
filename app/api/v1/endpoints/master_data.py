@@ -154,3 +154,59 @@ async def toggle_master_data_status(
         "is_active": new_status,
         "message": f"Option '{option['value']}' under '{option['category']}' is now {'active' if new_status else 'deactivated'}.",
     }
+
+
+from pydantic import BaseModel as _MasterPydanticBase
+
+
+class MasterDataOptionUpdate(_MasterPydanticBase):
+    value: Optional[str] = None
+    sort_order: Optional[int] = None
+    is_active: Optional[bool] = None
+
+
+@router.patch("/{option_id}", response_model=MasterDataOptionResponse, summary="Update a master data option (Super Admin / Admin)")
+async def update_master_data_option(
+    option_id: str,
+    payload: MasterDataOptionUpdate,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    if not ObjectId.is_valid(option_id):
+        raise HTTPException(status_code=400, detail="Invalid option ID")
+    existing = await db.master_data_options.find_one({"_id": ObjectId(option_id)})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Option not found")
+
+    updates = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    if "value" in updates:
+        updates["value"] = updates["value"].strip()
+        if not updates["value"]:
+            raise HTTPException(status_code=400, detail="Option value cannot be empty")
+    updates["updated_at"] = datetime.now(timezone.utc)
+
+    await db.master_data_options.update_one({"_id": ObjectId(option_id)}, {"$set": updates})
+    updated = await db.master_data_options.find_one({"_id": ObjectId(option_id)})
+    return MasterDataOptionResponse(
+        id=str(updated["_id"]),
+        category=updated["category"],
+        value=updated["value"],
+        is_active=updated.get("is_active", True),
+        sort_order=updated.get("sort_order", 0),
+        created_at=updated.get("created_at") or datetime.now(timezone.utc),
+    )
+
+
+@router.delete("/{option_id}", summary="Delete a master data option (Super Admin / Admin)")
+async def delete_master_data_option(
+    option_id: str,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    if not ObjectId.is_valid(option_id):
+        raise HTTPException(status_code=400, detail="Invalid option ID")
+    existing = await db.master_data_options.find_one({"_id": ObjectId(option_id)})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Option not found")
+    await db.master_data_options.delete_one({"_id": ObjectId(option_id)})
+    return {"status": "deleted", "id": option_id, "message": f"Deleted option '{existing.get('value')}'"}

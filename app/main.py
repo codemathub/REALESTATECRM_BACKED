@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 from pathlib import Path
 
 # Ensure project root is in sys.path so backend.app.* imports resolve anywhere
@@ -29,6 +29,9 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing application lifespan...")
     try:
         await connect_to_mongo()
+        from backend.app.core.database import get_database
+        from backend.app.api.v1.endpoints.audit import purge_expired_logs
+        await purge_expired_logs(get_database(), force=True)
     except Exception as e:
         logger.error(f"Failed to connect to MongoDB during startup: {e}")
     yield

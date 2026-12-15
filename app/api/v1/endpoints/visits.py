@@ -342,6 +342,7 @@ async def list_visits(
     my_visits: bool = Query(False),
     open_claims_only: bool = Query(False),
     date_filter: Optional[str] = Query(None, alias="date"),
+    tz_offset: int = Query(330, description="Client timezone offset in minutes east of UTC (default 330 for IST)"),
     search: Optional[str] = Query(None),
     property_id: Optional[str] = Query(None),
     limit: int = Query(50, ge=1, le=100),
@@ -380,14 +381,31 @@ async def list_visits(
     elif claim_status:
         query["claim_status"] = claim_status
 
-    if my_visits or (user_role in ("executive", "field_executive") and not open_claims_only and not claim_status):
-        # Executive default or explicit my_visits
-        query["$or"] = [
-            {"assigned_to": user_id_str},
-            {"claimed_by": user_id_str},
-        ]
+    and_clauses: list = []
+    if user_role == "field_executive":
+        if not open_claims_only:
+            and_clauses.append({
+                "$or": [
+                    {"assigned_to": user_id_str},
+                    {"claimed_by": user_id_str},
+                ]
+            })
+    elif user_role == "executive":
+        if not open_claims_only:
+            and_clauses.append({
+                "$or": [
+                    {"assigned_to": user_id_str},
+                    {"claimed_by": user_id_str},
+                    {"created_by": user_id_str},
+                ]
+            })
     elif my_visits:
-        query["assigned_to"] = user_id_str
+        and_clauses.append({
+            "$or": [
+                {"assigned_to": user_id_str},
+                {"claimed_by": user_id_str},
+            ]
+        })
 
     if status_filter and status_filter.lower() != "all":
         if "," in status_filter:
@@ -399,24 +417,30 @@ async def list_visits(
 
     if date_filter:
         try:
-            start_date = datetime.strptime(date_filter, "%Y-%m-%d").replace(tzinfo=timezone.utc) - timedelta(hours=12)
-            end_date = start_date + timedelta(hours=36)
-            query["$or"] = [
-                {"scheduled_at": {"$gte": start_date, "$lt": end_date}},
-                {"scheduled_at": {"$regex": f"^{date_filter}"}},
-            ]
+            local_tz = timezone(timedelta(minutes=tz_offset))
+            local_start = datetime.strptime(date_filter, "%Y-%m-%d").replace(tzinfo=local_tz)
+            start_utc = local_start.astimezone(timezone.utc)
+            end_utc = start_utc + timedelta(days=1)
+            and_clauses.append({
+                "scheduled_at": {"$gte": start_utc, "$lt": end_utc}
+            })
         except ValueError:
             pass
 
     if search:
         s_clean = search.strip()
         escaped = re.escape(s_clean)
-        query["$or"] = [
-            {"visit_id": {"$regex": escaped, "$options": "i"}},
-            {"customer_name": {"$regex": escaped, "$options": "i"}},
-            {"property_id": {"$regex": escaped, "$options": "i"}},
-            {"property_society": {"$regex": escaped, "$options": "i"}},
-        ]
+        and_clauses.append({
+            "$or": [
+                {"visit_id": {"$regex": escaped, "$options": "i"}},
+                {"customer_name": {"$regex": escaped, "$options": "i"}},
+                {"property_id": {"$regex": escaped, "$options": "i"}},
+                {"property_society": {"$regex": escaped, "$options": "i"}},
+            ]
+        })
+
+    if and_clauses:
+        query["$and"] = and_clauses
 
     total = await db.visits.count_documents(query)
     docs = await db.visits.find(query).sort("scheduled_at", 1).skip(skip).limit(limit).to_list(length=limit)
@@ -424,20 +448,57 @@ async def list_visits(
     is_field = user_role == "field_executive"
     items = [await visit_doc_to_response(db, d, strip_financials=is_field) for d in docs]
 
-    # Compute operational KPI metrics
+    # Compute operational KPI metrics using exact local day boundaries
     open_claims_count = await db.visits.count_documents({"claim_status": "unclaimed", "status": "scheduled"})
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    local_tz = timezone(timedelta(minutes=tz_offset))
+    local_now = datetime.now(local_tz)
+    today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
     today_end = today_start + timedelta(days=1)
-    today_visits_count = await db.visits.count_documents({
+    today_query: dict = {
         "scheduled_at": {"$gte": today_start, "$lt": today_end},
-        "status": {"$in": ["scheduled", "in_progress", "completed"]},
-    })
+        "status": {"$in": ["scheduled", "confirmed", "rescheduled", "claimed", "in_progress"]},
+    }
+    if user_role in ("executive", "field_executive"):
+        today_query["$or"] = [{"assigned_to": user_id_str}, {"claimed_by": user_id_str}]
+    today_visits_count = await db.visits.count_documents(today_query)
 
     return VisitsListResponse(
         items=items,
         total=total,
         open_claims_count=open_claims_count,
         today_visits_count=today_visits_count,
+    )
+
+
+async def _assert_visit_access(db, doc: dict, current_user: dict, action: str = "view") -> None:
+    user_role = (current_user.get("role") or "executive").lower()
+    if user_role in ("super_admin", "admin"):
+        return
+    user_id_str = str(current_user["_id"])
+    if user_role == "field_executive":
+        is_mine = str(doc.get("assigned_to") or "") == user_id_str or str(doc.get("claimed_by") or "") == user_id_str
+        is_open_view = action == "view" and doc.get("claim_status") == "unclaimed"
+        if not (is_mine or is_open_view):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only access or update visits assigned to you.",
+            )
+        return
+    # executive
+    is_mine = (
+        str(doc.get("assigned_to") or "") == user_id_str
+        or str(doc.get("claimed_by") or "") == user_id_str
+        or str(doc.get("created_by") or "") == user_id_str
+    )
+    if is_mine or (action == "view" and doc.get("claim_status") == "unclaimed"):
+        return
+    enq = await get_enquiry_doc(db, doc["enquiry_id"]) if doc.get("enquiry_id") else None
+    enq_owner = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to") or (enq or {}).get("responsible_employee_id")
+    if enq_owner and str(enq_owner) == user_id_str:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only the executive handling this visit/enquiry or Admin can access or modify it.",
     )
 
 
@@ -454,6 +515,7 @@ async def get_visit(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Visit '{visit_id}' not found.",
         )
+    await _assert_visit_access(db, doc, current_user, action="view")
     return await visit_doc_to_response(db, doc, strip_financials=(current_user.get("role") == "field_executive"))
 
 
@@ -517,11 +579,11 @@ async def claim_visit(
     await broadcast_notification(
         db=db,
         target_roles=["super_admin", "admin"],
-        title=f"Visit Claimed: {doc.get('property_society') or doc.get('property_id')}",
-        body=f"Claimed by {current_user.get('full_name', 'Executive')} for {doc.get('customer_name')}.",
+        title=f"Visit Claimed: {updated_doc.get('property_society') or updated_doc.get('property_id')}",
+        body=f"Claimed by {current_user.get('full_name', 'Executive')} for {updated_doc.get('customer_name')}.",
         notification_type="visit_claimed",
         entity_type="visit",
-        entity_id=doc["visit_id"],
+        entity_id=updated_doc["visit_id"],
     )
 
     return await visit_doc_to_response(db, updated_doc)
@@ -559,14 +621,8 @@ async def complete_visit(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
-    if actor_role == "executive" and not (
-        str(doc.get("assigned_to") or "") == user_id_str
-        or (doc.get("assignment_type") == "self" and str(doc.get("scheduled_by") or "") == user_id_str)
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Executives can only complete visits that are self-assigned or assigned to them. You may reschedule.",
-        )
+    if actor_role == "executive":
+        await _assert_visit_access(db, doc, current_user, action="cancel")
 
     # Addendum Rule 3: Mandatory visit notes when Field Executive marks Visit Completed
     if actor_role == "field_executive" and not (payload.remarks and len(payload.remarks.strip()) >= 3):
@@ -735,6 +791,8 @@ async def reschedule_visit(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
 
+    await _assert_visit_access(db, doc, current_user, action="reschedule")
+
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
@@ -808,14 +866,8 @@ async def cancel_visit(
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
 
-    if actor_role == "executive" and not (
-        str(doc.get("assigned_to") or "") == user_id_str
-        or (doc.get("assignment_type") == "self" and str(doc.get("scheduled_by") or "") == user_id_str)
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Executives can only complete visits that are self-assigned or assigned to them. You may reschedule.",
-        )
+    if actor_role == "executive":
+        await _assert_visit_access(db, doc, current_user, action="cancel")
 
     # Addendum Rule 3: Mandatory visit notes when Field Executive marks Visit Completed
     if actor_role == "field_executive" and not (payload.remarks and len(payload.remarks.strip()) >= 3):
@@ -915,11 +967,11 @@ async def reassign_visit(
     await broadcast_notification(
         db=db,
         target_roles=["super_admin", "admin"],
-        title=f"Visit Claimed: {doc.get('property_society') or doc.get('property_id')}",
-        body=f"Claimed by {current_user.get('full_name', 'Executive')} for {doc.get('customer_name')}.",
+        title=f"Visit Claimed: {updated_doc.get('property_society') or updated_doc.get('property_id')}",
+        body=f"Claimed by {current_user.get('full_name', 'Executive')} for {updated_doc.get('customer_name')}.",
         notification_type="visit_claimed",
         entity_type="visit",
-        entity_id=doc["visit_id"],
+        entity_id=updated_doc["visit_id"],
     )
 
     return await visit_doc_to_response(db, updated_doc)
@@ -1143,11 +1195,11 @@ async def abort_deal_from_visit(
     await broadcast_notification(
         db=db,
         target_roles=["super_admin", "admin"],
-        title=f"Visit Claimed: {doc.get('property_society') or doc.get('property_id')}",
-        body=f"Claimed by {current_user.get('full_name', 'Executive')} for {doc.get('customer_name')}.",
+        title=f"Visit Claimed: {updated_doc.get('property_society') or updated_doc.get('property_id')}",
+        body=f"Claimed by {current_user.get('full_name', 'Executive')} for {updated_doc.get('customer_name')}.",
         notification_type="visit_claimed",
         entity_type="visit",
-        entity_id=doc["visit_id"],
+        entity_id=updated_doc["visit_id"],
     )
 
     return await visit_doc_to_response(db, updated_doc)
@@ -1231,6 +1283,8 @@ async def get_visit_timeline(
     doc = await get_visit_doc(db, visit_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+
+    await _assert_visit_access(db, doc, current_user, action="view")
 
     events = await db.activity_events.find(
         {"entity_type": "visit", "entity_id": doc["visit_id"]}

@@ -171,6 +171,27 @@ class AuditEventResponse(BaseModel):
 class AuditLogListResponse(BaseModel):
     items: List[AuditEventResponse]
     total: int
+    page: int = 1
+    limit: int = 50
+    pages: int = 1
+
+
+_last_log_purge_at: Optional[datetime] = None
+
+
+async def purge_expired_logs(db, force: bool = False) -> None:
+    """Auto-delete activity_events and audit_logs older than 3 months (90 days)."""
+    global _last_log_purge_at
+    now = datetime.now(timezone.utc)
+    if not force and _last_log_purge_at and (now - _last_log_purge_at) < timedelta(hours=1):
+        return
+    _last_log_purge_at = now
+    cutoff = now - timedelta(days=90)
+    try:
+        await db.activity_events.delete_many({"created_at": {"$lt": cutoff}})
+        await db.audit_logs.delete_many({"created_at": {"$lt": cutoff}})
+    except Exception:
+        pass
 
 
 @router.get("", response_model=AuditLogListResponse, summary="Query append-only audit trail (Super Admin / Admin only)")
@@ -182,11 +203,16 @@ async def get_audit_logs(
     actor_id: Optional[str] = None,
     category: Optional[str] = None,
     include_admin: bool = Query(default=False),
-    limit: int = Query(default=100, ge=1, le=500),
+    page: Optional[int] = Query(default=None, ge=1),
+    limit: int = Query(default=50, ge=1, le=500),
     skip: int = Query(default=0, ge=0),
     current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     db = get_database()
+    await purge_expired_logs(db)
+    if page is not None:
+        skip = (page - 1) * limit
+    current_page = (skip // limit) + 1 if limit > 0 else 1
     query: dict = {}
 
     cat = (category or "").lower()
@@ -401,7 +427,8 @@ async def get_audit_logs(
             )
         )
 
-    return AuditLogListResponse(items=items, total=total)
+    total_pages = max(1, (total + limit - 1) // limit) if limit > 0 else 1
+    return AuditLogListResponse(items=items, total=total, page=current_page, limit=limit, pages=total_pages)
 
 
 @router.get("/employee-performance/{user_id}", summary="Detailed per-employee performance breakdown (Admin / Super Admin)")
@@ -664,3 +691,24 @@ async def get_15_day_policy_lifecycle(
         "milestones": milestones,
         "events": events,
     }
+
+
+@router.delete("/{log_id}", summary="Delete an activity or audit log entry (Super Admin / Admin)")
+async def delete_audit_log_entry(
+    log_id: str,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    db = get_database()
+    if not ObjectId.is_valid(log_id):
+        raise HTTPException(status_code=400, detail="Invalid log ID")
+
+    oid = ObjectId(log_id)
+    res_ev = await db.activity_events.delete_one({"_id": oid})
+    if res_ev.deleted_count > 0:
+        return {"status": "deleted", "id": log_id}
+
+    res_al = await db.audit_logs.delete_one({"_id": oid})
+    if res_al.deleted_count > 0:
+        return {"status": "deleted", "id": log_id}
+
+    raise HTTPException(status_code=404, detail="Log entry not found")

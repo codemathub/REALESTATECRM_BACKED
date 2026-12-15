@@ -321,11 +321,29 @@ async def get_customer_360(
         enq_query["$or"].append({"customer_phone_normalized": phone_norm})
     enquiries_docs = await db.enquiries.find(enq_query).sort([("created_at", -1)]).to_list(100)
 
+    # Pre-fetch active meetings for these enquiries so stale meeting_scheduled never shows
+    enq_ids = [eq.get("enquiry_id") for eq in enquiries_docs if eq.get("enquiry_id")]
+    active_m_map: dict = {}
+    if enq_ids:
+        active_meetings = await db.meetings.find({
+            "enquiry_id": {"$in": enq_ids},
+            "status": {"$in": ["scheduled", "confirmed", "rescheduled", "meeting_followup"]},
+        }).to_list(length=500)
+        for m in active_meetings:
+            eid = m.get("enquiry_id")
+            if eid:
+                active_m_map[eid] = active_m_map.get(eid, 0) + 1
+
     formatted_enquiries = []
     matched_properties_dict = {}
     for eq in enquiries_docs:
         eq["id"] = str(eq["_id"])
         eq["_id"] = str(eq["_id"])
+        m_cnt = active_m_map.get(eq.get("enquiry_id"), 0)
+        eq["active_meeting_count"] = m_cnt
+        eq["has_active_meeting"] = m_cnt > 0
+        if m_cnt == 0 and eq.get("status") == "meeting_scheduled":
+            eq["status"] = "follow_up"
         # Resolve real creator name & role ("who added this requirement")
         creator_id = str(eq.get("created_by") or eq.get("assigned_to") or "")
         creator_name = user_name_map.get(creator_id) or eq.get("created_by_name") or eq.get("creator_name") or current_user.get("full_name", "Admin")

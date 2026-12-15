@@ -91,6 +91,8 @@ async def create_followup(
     Derives authoritative enquiry timestamps.
     """
     db = get_database()
+    if (current_user.get("role") or "").lower() == "field_executive":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot create or manage follow-ups.")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
@@ -170,16 +172,21 @@ async def create_followup(
     # Recalculate derived enquiry timestamps
     await recalculate_enquiry_followup_timestamps(db, enquiry["enquiry_id"])
 
-    # Audit event
+    # Audit event on enquiry timeline + admin activity log
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Staff"
     await db.activity_events.insert_one({
         "event_type": "followup.created",
-        "entity_type": "followup",
-        "entity_id": followup_id,
+        "entity_type": "enquiry",
+        "entity_id": enquiry["enquiry_id"],
         "actor_id": user_id_str,
+        "actor_name": actor_name,
         "actor_role": current_user.get("role", "executive"),
         "details": {
+            "followup_id": followup_id,
             "enquiry_id": enquiry["enquiry_id"],
+            "notes": payload.notes,
             "scheduled_at": payload.scheduled_at.isoformat(),
+            "message": f"Follow-up {followup_id} scheduled by {actor_name}" + (f": {payload.notes}" if payload.notes else ""),
         },
         "created_at": now,
     })
@@ -205,11 +212,24 @@ async def list_followups(
     List follow-ups with range filters (today, upcoming, overdue, completed) and employee scopes.
     """
     db = get_database()
+    user_role = (current_user.get("role") or "executive").lower()
+    user_id_str = str(current_user["_id"])
+    if user_role == "field_executive":
+        return FollowUpsListResponse(items=[], total=0, overdue_count=0, today_count=0, upcoming_count=0)
+
     now = datetime.now(timezone.utc)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     today_end = today_start + timedelta(days=1)
 
     query: dict = {}
+    and_clauses: list = []
+    if user_role == "executive":
+        and_clauses.append({
+            "$or": [
+                {"responsible_employee": user_id_str},
+                {"created_by": user_id_str},
+            ]
+        })
 
     if enquiry_id:
         query["enquiry_id"] = enquiry_id
@@ -217,7 +237,7 @@ async def list_followups(
         query["property_id"] = property_id.upper()
     if entity_type:
         if entity_type == "enquiry":
-            query["$or"] = [{"entity_type": "enquiry"}, {"entity_type": {"$exists": False}}]
+            and_clauses.append({"$or": [{"entity_type": "enquiry"}, {"entity_type": {"$exists": False}}]})
         else:
             query["entity_type"] = entity_type
     if customer_id:
@@ -242,29 +262,45 @@ async def list_followups(
 
     if search:
         escaped = re.escape(search.strip())
-        query["$or"] = [
-            {"followup_id": {"$regex": escaped, "$options": "i"}},
-            {"customer_name": {"$regex": escaped, "$options": "i"}},
-            {"customer_phone": {"$regex": escaped}},
-            {"enquiry_id": {"$regex": escaped, "$options": "i"}},
-            {"notes": {"$regex": escaped, "$options": "i"}},
-        ]
+        and_clauses.append({
+            "$or": [
+                {"followup_id": {"$regex": escaped, "$options": "i"}},
+                {"customer_name": {"$regex": escaped, "$options": "i"}},
+                {"customer_phone": {"$regex": escaped}},
+                {"enquiry_id": {"$regex": escaped, "$options": "i"}},
+                {"property_id": {"$regex": escaped, "$options": "i"}},
+                {"property_label": {"$regex": escaped, "$options": "i"}},
+                {"notes": {"$regex": escaped, "$options": "i"}},
+            ]
+        })
+
+    if and_clauses:
+        query["$and"] = and_clauses
 
     total = await db.followups.count_documents(query)
     docs = await db.followups.find(query).sort("scheduled_at", 1).skip(skip).limit(limit).to_list(length=limit)
 
     items = [await followup_doc_to_response(db, d) for d in docs]
 
-    # Compute KPI badges
+    # Compute KPI badges (role-scoped)
+    kpi_base: dict = {}
+    if user_role == "executive":
+        kpi_base["$or"] = [
+            {"responsible_employee": user_id_str},
+            {"created_by": user_id_str},
+        ]
     overdue_count = await db.followups.count_documents({
+        **kpi_base,
         "scheduled_at": {"$lt": now},
         "status": "scheduled",
     })
     today_count = await db.followups.count_documents({
+        **kpi_base,
         "scheduled_at": {"$gte": today_start, "$lt": today_end},
         "status": {"$ne": "cancelled"},
     })
     upcoming_count = await db.followups.count_documents({
+        **kpi_base,
         "scheduled_at": {"$gte": today_end},
         "status": "scheduled",
     })
@@ -315,6 +351,25 @@ async def get_calendar_agenda(
     return agenda
 
 
+async def _assert_followup_access(db, doc: dict, current_user: dict) -> None:
+    user_role = (current_user.get("role") or "executive").lower()
+    if user_role in ("super_admin", "admin"):
+        return
+    if user_role == "field_executive":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot access follow-ups.")
+    user_id_str = str(current_user["_id"])
+    if str(doc.get("responsible_employee") or "") == user_id_str or str(doc.get("created_by") or "") == user_id_str:
+        return
+    if doc.get("enquiry_id"):
+        enq = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]})
+        if enq and user_id_str in (str(enq.get("claimed_by") or ""), str(enq.get("assigned_to") or ""), str(enq.get("responsible_employee_id") or "")):
+            return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only the executive handling this follow-up or Admin can access or modify it.",
+    )
+
+
 @router.get("/{followup_id}", response_model=FollowUpResponse)
 async def get_followup(
     followup_id: str,
@@ -328,6 +383,7 @@ async def get_followup(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Follow-up '{followup_id}' not found.",
         )
+    await _assert_followup_access(db, doc, current_user)
     return await followup_doc_to_response(db, doc)
 
 
@@ -341,12 +397,15 @@ async def complete_followup(
     Complete follow-up with mandatory outcome, remarks, and optional next scheduled follow-up.
     """
     db = get_database()
+    if (current_user.get("role") or "").lower() == "field_executive":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot create or manage follow-ups.")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
     doc = await get_followup_doc(db, followup_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Follow-up '{followup_id}' not found.")
+    await _assert_followup_access(db, doc, current_user)
 
     updated_doc = await db.followups.find_one_and_update(
         {"_id": doc["_id"]},
@@ -367,13 +426,16 @@ async def complete_followup(
         next_fid = await generate_followup_id(db)
         await db.followups.insert_one({
             "followup_id": next_fid,
-            "customer_id": doc["customer_id"],
-            "customer_name": doc["customer_name"],
-            "customer_phone": doc["customer_phone"],
-            "enquiry_id": doc["enquiry_id"],
+            "entity_type": doc.get("entity_type", "enquiry"),
+            "property_id": doc.get("property_id"),
+            "property_label": doc.get("property_label"),
+            "customer_id": doc.get("customer_id"),
+            "customer_name": doc.get("customer_name"),
+            "customer_phone": doc.get("customer_phone", ""),
+            "enquiry_id": doc.get("enquiry_id"),
             "enquiry_requirement": doc.get("enquiry_requirement"),
             "scheduled_at": payload.next_followup_at,
-            "responsible_employee": doc["responsible_employee"],
+            "responsible_employee": doc.get("responsible_employee"),
             "notes": payload.next_followup_notes or f"Follow-up after {doc['followup_id']}",
             "status": "scheduled",
             "created_by": user_id_str,
@@ -381,17 +443,28 @@ async def complete_followup(
             "updated_at": now,
         })
 
-    # Recalculate derived enquiry timestamps
-    await recalculate_enquiry_followup_timestamps(db, doc["enquiry_id"])
+    # Recalculate derived enquiry timestamps only for enquiry follow-ups
+    if doc.get("enquiry_id"):
+        await recalculate_enquiry_followup_timestamps(db, doc["enquiry_id"])
+
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Staff"
+    target_entity_type = "property" if doc.get("entity_type") == "property" else "enquiry"
+    target_entity_id = doc.get("property_id") if target_entity_type == "property" else doc.get("enquiry_id")
 
     # Audit event
     await db.activity_events.insert_one({
         "event_type": "followup.completed",
-        "entity_type": "followup",
-        "entity_id": doc["followup_id"],
+        "entity_type": target_entity_type,
+        "entity_id": target_entity_id or doc["followup_id"],
         "actor_id": user_id_str,
+        "actor_name": actor_name,
         "actor_role": current_user.get("role", "executive"),
-        "details": {"outcome": payload.outcome, "remarks": payload.remarks},
+        "details": {
+            "followup_id": doc["followup_id"],
+            "outcome": payload.outcome,
+            "remarks": payload.remarks,
+            "message": f"Follow-up {doc['followup_id']} completed ({payload.outcome})" + (f": {payload.remarks}" if payload.remarks else ""),
+        },
         "created_at": now,
     })
 
@@ -406,12 +479,15 @@ async def reschedule_followup(
 ):
     """Reschedule follow-up with mandatory reason."""
     db = get_database()
+    if (current_user.get("role") or "").lower() == "field_executive":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot create or manage follow-ups.")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
     doc = await get_followup_doc(db, followup_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Follow-up '{followup_id}' not found.")
+    await _assert_followup_access(db, doc, current_user)
 
     updated_doc = await db.followups.find_one_and_update(
         {"_id": doc["_id"]},
@@ -426,15 +502,25 @@ async def reschedule_followup(
         return_document=ReturnDocument.AFTER,
     )
 
-    await recalculate_enquiry_followup_timestamps(db, doc["enquiry_id"])
+    if doc.get("enquiry_id"):
+        await recalculate_enquiry_followup_timestamps(db, doc["enquiry_id"])
 
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Staff"
+    target_entity_type = "property" if doc.get("entity_type") == "property" else "enquiry"
+    target_entity_id = doc.get("property_id") if target_entity_type == "property" else doc.get("enquiry_id")
     await db.activity_events.insert_one({
         "event_type": "followup.rescheduled",
-        "entity_type": "followup",
-        "entity_id": doc["followup_id"],
+        "entity_type": target_entity_type,
+        "entity_id": target_entity_id or doc["followup_id"],
         "actor_id": user_id_str,
+        "actor_name": actor_name,
         "actor_role": current_user.get("role", "executive"),
-        "details": {"reason": payload.reason, "new_scheduled_at": payload.new_scheduled_at.isoformat()},
+        "details": {
+            "followup_id": doc["followup_id"],
+            "reason": payload.reason,
+            "new_scheduled_at": payload.new_scheduled_at.isoformat(),
+            "message": f"Follow-up {doc['followup_id']} rescheduled by {actor_name}: {payload.reason}",
+        },
         "created_at": now,
     })
 
@@ -449,12 +535,15 @@ async def cancel_followup(
 ):
     """Cancel follow-up with mandatory reason."""
     db = get_database()
+    if (current_user.get("role") or "").lower() == "field_executive":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot create or manage follow-ups.")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
     doc = await get_followup_doc(db, followup_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Follow-up '{followup_id}' not found.")
+    await _assert_followup_access(db, doc, current_user)
 
     updated_doc = await db.followups.find_one_and_update(
         {"_id": doc["_id"]},
@@ -468,15 +557,24 @@ async def cancel_followup(
         return_document=ReturnDocument.AFTER,
     )
 
-    await recalculate_enquiry_followup_timestamps(db, doc["enquiry_id"])
+    if doc.get("enquiry_id"):
+        await recalculate_enquiry_followup_timestamps(db, doc["enquiry_id"])
 
+    actor_name = current_user.get("full_name") or current_user.get("email") or "Staff"
+    target_entity_type = "property" if doc.get("entity_type") == "property" else "enquiry"
+    target_entity_id = doc.get("property_id") if target_entity_type == "property" else doc.get("enquiry_id")
     await db.activity_events.insert_one({
         "event_type": "followup.cancelled",
-        "entity_type": "followup",
-        "entity_id": doc["followup_id"],
+        "entity_type": target_entity_type,
+        "entity_id": target_entity_id or doc["followup_id"],
         "actor_id": user_id_str,
+        "actor_name": actor_name,
         "actor_role": current_user.get("role", "executive"),
-        "details": {"reason": payload.reason},
+        "details": {
+            "followup_id": doc["followup_id"],
+            "reason": payload.reason,
+            "message": f"Follow-up {doc['followup_id']} cancelled by {actor_name}: {payload.reason}",
+        },
         "created_at": now,
     })
 
@@ -500,6 +598,8 @@ async def add_followup_note(
     Appends with author name and timestamp for complete auditability.
     """
     db = get_database()
+    if (current_user.get("role") or "").lower() == "field_executive":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot create or manage follow-ups.")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
     author_name = current_user.get("full_name") or current_user.get("email") or "Agent"
@@ -507,6 +607,7 @@ async def add_followup_note(
     doc = await get_followup_doc(db, followup_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Follow-up '{followup_id}' not found.")
+    await _assert_followup_access(db, doc, current_user)
 
     timestamp_str = now.strftime("%d %b %Y, %I:%M %p")
     new_note_entry = f"[{timestamp_str} - {author_name}]: {payload.notes.strip()}"
@@ -528,13 +629,20 @@ async def add_followup_note(
         return_document=ReturnDocument.AFTER,
     )
 
+    target_entity_type = "property" if doc.get("entity_type") == "property" else "enquiry"
+    target_entity_id = doc.get("property_id") if target_entity_type == "property" else doc.get("enquiry_id")
     await db.activity_events.insert_one({
         "event_type": "followup.note_added",
-        "entity_type": "followup",
-        "entity_id": doc["followup_id"],
+        "entity_type": target_entity_type,
+        "entity_id": target_entity_id or doc["followup_id"],
         "actor_id": user_id_str,
+        "actor_name": author_name,
         "actor_role": current_user.get("role", "executive"),
-        "details": {"new_note": payload.notes.strip()},
+        "details": {
+            "followup_id": doc["followup_id"],
+            "new_note": payload.notes.strip(),
+            "message": f"Follow-up note added by {author_name}: {payload.notes.strip()}",
+        },
         "created_at": now,
     })
 

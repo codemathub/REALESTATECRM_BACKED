@@ -421,6 +421,36 @@ async def complete_meeting(
     if not updated:
         raise HTTPException(status_code=409, detail="Meeting state already transitioned (concurrent action blocked)")
 
+    # Recompute enquiry active meeting status + handle customer_id removal on meeting_fail
+    enq_id = meeting["enquiry_id"]
+    active_m_cnt = await db.meetings.count_documents({
+        "enquiry_id": enq_id,
+        "status": {"$in": ["scheduled", "rescheduled", "meeting_followup"]},
+    })
+    enq_updates: Dict[str, Any] = {
+        "has_active_meeting": active_m_cnt > 0,
+        "active_meeting_count": active_m_cnt,
+        "updated_at": now,
+    }
+    if payload.outcome == "meeting_fail":
+        old_cust_id = meeting.get("customer_id")
+        enq_updates["customer_id"] = None
+        await db.meetings.update_one({"id": canonical_id}, {"$set": {"customer_id": None}})
+        if active_m_cnt == 0:
+            enq_updates["status"] = "follow_up"
+        if old_cust_id:
+            await log_activity(
+                db=db,
+                event_type="customer_id.removed",
+                entity_type="enquiry",
+                entity_id=enq_id,
+                actor_id=actor_id,
+                actor_name=actor_name,
+                actor_role=actor_role,
+                details={"removed_customer_id": old_cust_id, "reason": "Meeting marked Failed", "message": f"Customer ID {old_cust_id} removed after meeting {canonical_id} failed"},
+            )
+    await db.enquiries.update_one({"enquiry_id": enq_id}, {"$set": enq_updates})
+
     # Addendum Rule 4: If Admin/another agent marks meeting successful, notify handling Executive to move to Closing Deal
     if payload.outcome == "deal_closed":
         enq_doc = await get_enquiry_doc(db, meeting["enquiry_id"])
@@ -577,6 +607,31 @@ async def notify_executive_from_meeting(
     return _serialize_meeting(updated)
 
 
+async def _assert_meeting_access(db, meeting: Dict[str, Any], current_user: Dict[str, Any], action: str = "view") -> None:
+    actor_id = str(current_user["_id"])
+    actor_role = (current_user.get("role") or "executive").lower()
+    if actor_role in ("super_admin", "admin"):
+        return
+    if actor_role == "field_executive":
+        if action != "view" or str(meeting.get("responsible_user_id") or "") != actor_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Field Executives can only view meetings assigned to them.",
+            )
+        return
+    # executive: only allowed if scheduled by, responsible for, or owns the linked enquiry
+    if str(meeting.get("scheduled_by_id") or "") == actor_id or str(meeting.get("responsible_user_id") or "") == actor_id:
+        return
+    enq = await get_enquiry_doc(db, meeting["enquiry_id"]) if meeting.get("enquiry_id") else None
+    owner_id = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to") or (enq or {}).get("responsible_employee_id")
+    if owner_id and str(owner_id) == actor_id:
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="Only the executive handling this enquiry/meeting or Admin can access or modify it.",
+    )
+
+
 @router.get("/{meeting_id}/timeline", summary="Meeting activity timeline with actor names")
 async def get_meeting_timeline(
     meeting_id: str,
@@ -586,6 +641,7 @@ async def get_meeting_timeline(
     meeting = await _get_meeting_doc(db, meeting_id)
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
+    await _assert_meeting_access(db, meeting, current_user, action="view")
     canonical_id = meeting["id"]
     logs = await db.activity_events.find({
         "$or": [
@@ -621,6 +677,26 @@ async def delete_meeting(
     canonical_id = meeting["id"]
 
     await db.meetings.delete_one({"id": canonical_id})
+    now = datetime.now(timezone.utc)
+    enq_id = meeting["enquiry_id"]
+    active_m_cnt = await db.meetings.count_documents({
+        "enquiry_id": enq_id,
+        "status": {"$in": ["scheduled", "rescheduled", "meeting_followup"]},
+    })
+    enq_doc = await db.enquiries.find_one({"enquiry_id": enq_id})
+    enq_set: Dict[str, Any] = {
+        "has_active_meeting": active_m_cnt > 0,
+        "active_meeting_count": active_m_cnt,
+        "updated_at": now,
+    }
+    if active_m_cnt == 0 and (enq_doc or {}).get("status") == "meeting_scheduled":
+        has_active_visit = await db.visits.count_documents({
+            "enquiry_id": enq_id,
+            "status": {"$in": ["scheduled", "rescheduled", "in_progress"]},
+        })
+        enq_set["status"] = "visit_scheduled" if has_active_visit > 0 else "follow_up"
+    await db.enquiries.update_one({"enquiry_id": enq_id}, {"$set": enq_set})
+
     actor_id = str(current_user["_id"])
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "admin")
