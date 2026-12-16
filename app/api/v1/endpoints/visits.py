@@ -161,21 +161,20 @@ async def create_visit(
         if prop.get("status") != "available":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Property '{prop['property_id']}' is {prop.get('status')} and not available for visits.",
+                detail=f"This property is not available for visits because its status is currently {str(prop.get('status') or 'unavailable').replace('_', ' ')}.",
             )
-        # Guard 1: Prevent duplicate active visit for same customer/enquiry + property
+        # Guard 1: Allow only ONE visit per enquiry/customer + property (can reschedule existing, cannot schedule a second)
         dup_visit = await db.visits.find_one({
             "$or": [
                 {"customer_id": enquiry["customer_id"]},
                 {"enquiry_id": enquiry["enquiry_id"]},
             ],
             "property_id": prop["property_id"],
-            "status": {"$in": ["scheduled", "confirmed", "rescheduled", "claimed"]},
         })
         if dup_visit:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"An active visit ({dup_visit['visit_id']}) is already scheduled for this customer and property.",
+                detail="A visit is already scheduled for this customer and property. Please reschedule the existing visit instead.",
             )
 
     user_role = current_user.get("role", "executive")
@@ -200,7 +199,7 @@ async def create_visit(
     if scheduled_utc < now - timedelta(minutes=2):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot schedule a visit in the past. Please choose a current or future date/time.",
+            detail="You cannot schedule a visit for a past date or time. Please choose a future date and time.",
         )
 
     await check_assignee_time_conflict(db, assigned_to, scheduled_utc)
@@ -336,7 +335,7 @@ async def create_visit(
 @router.get("", response_model=VisitsListResponse)
 async def list_visits(
     status_filter: Optional[str] = Query(None, alias="status"),
-    tab: Optional[str] = Query(None, description="total | completed | history"),
+    tab: Optional[str] = Query(None, description="today | upcoming | total | completed | history"),
     month: Optional[str] = Query(None, description="YYYY-MM month filter"),
     claim_status: Optional[str] = Query(None),
     my_visits: bool = Query(False),
@@ -362,6 +361,21 @@ async def list_visits(
 
     if tab == "total":
         query["status"] = {"$nin": ["completed", "cancelled"]}
+    elif tab == "today":
+        local_tz = timezone(timedelta(minutes=tz_offset))
+        local_now = datetime.now(local_tz)
+        local_today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        t_start = local_today_start.astimezone(timezone.utc)
+        t_end = t_start + timedelta(days=1)
+        query["status"] = {"$nin": ["completed", "cancelled"]}
+        query["scheduled_at"] = {"$gte": t_start, "$lt": t_end}
+    elif tab == "upcoming":
+        local_tz = timezone(timedelta(minutes=tz_offset))
+        local_now = datetime.now(local_tz)
+        local_today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        t_end = (local_today_start + timedelta(days=1)).astimezone(timezone.utc)
+        query["status"] = {"$nin": ["completed", "cancelled"]}
+        query["scheduled_at"] = {"$gte": t_end}
     elif tab == "completed":
         query["status"] = "completed"
     elif tab == "history":
@@ -481,7 +495,7 @@ async def _assert_visit_access(db, doc: dict, current_user: dict, action: str = 
         if not (is_mine or is_open_view):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="You can only access or update visits assigned to you.",
+                detail="You can only view or update visits assigned to you.",
             )
         return
     # executive
@@ -498,7 +512,7 @@ async def _assert_visit_access(db, doc: dict, current_user: dict, action: str = 
         return
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
-        detail="Only the executive handling this visit/enquiry or Admin can access or modify it.",
+        detail="Only the assigned Executive or Admin can view or update this visit.",
     )
 
 
@@ -562,7 +576,7 @@ async def claim_visit(
         # Already claimed or direct assigned
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Visit was already claimed by another executive or is not available for claiming.",
+            detail="This visit has already been accepted by another executive or is no longer available.",
         )
 
     # Record Audit Event
@@ -615,7 +629,7 @@ async def complete_visit(
     if sched_dt and now < sched_dt:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Visit cannot be marked completed before its scheduled date & time.",
+            detail="You can mark this visit as completed only after its scheduled time.",
         )
 
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
@@ -628,7 +642,7 @@ async def complete_visit(
     if actor_role == "field_executive" and not (payload.remarks and len(payload.remarks.strip()) >= 3):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Visit completion notes are mandatory for Field Executives (min 3 characters).",
+            detail="Please add visit notes (at least 3 characters) before completing the visit.",
         )
 
     updated_doc = await db.visits.find_one_and_update(
@@ -645,7 +659,7 @@ async def complete_visit(
         return_document=ReturnDocument.AFTER,
     )
     if not updated_doc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Visit is already completed")
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This visit has already been completed.")
 
     # Dual Deal Sync: Only Admin/Executive (NEVER field_executive) can trigger deal closure from visit
     outcome_str = (payload.outcome or "").lower()
@@ -800,7 +814,7 @@ async def reschedule_visit(
     if new_sched_utc < now - timedelta(minutes=2):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot reschedule a visit to a past date/time.",
+            detail="You cannot reschedule a visit to a past date or time.",
         )
 
     await check_assignee_time_conflict(db, doc.get("assigned_to"), new_sched_utc, exclude_visit_id=doc["visit_id"])
@@ -820,7 +834,7 @@ async def reschedule_visit(
         return_document=ReturnDocument.AFTER,
     )
     if not updated_doc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cannot reschedule a completed visit")
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Completed visits cannot be rescheduled.")
 
     await db.activity_events.insert_one({
         "event_type": "visit.rescheduled",
@@ -873,7 +887,7 @@ async def cancel_visit(
     if actor_role == "field_executive" and not (payload.remarks and len(payload.remarks.strip()) >= 3):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Visit completion notes are mandatory for Field Executives (min 3 characters).",
+            detail="Please add visit notes (at least 3 characters) before completing the visit.",
         )
 
     updated_doc = await db.visits.find_one_and_update(
@@ -1000,7 +1014,7 @@ async def close_deal_from_visit(
     if sched_dt and now < sched_dt:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot close a deal from an upcoming visit before its scheduled time.",
+            detail="You can start closing the deal only after the scheduled visit time.",
         )
 
     enquiry = await get_enquiry_doc(db, visit["enquiry_id"])

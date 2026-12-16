@@ -105,3 +105,27 @@ async def register_push_token(
     )
 
     return {"message": "Push token registered successfully.", "detail": "Push token registered successfully"}
+
+
+@router.delete("/push-token", status_code=status.HTTP_200_OK)
+async def unregister_push_token(
+    device_id: Optional[str] = Query(None),
+    current_user: dict = Depends(get_current_user),
+):
+    """Remove registered Expo push token(s) on logout so notifications stop on this device."""
+    db = get_database()
+    user_id_str = str(current_user["_id"])
+    query: dict = {
+        "$or": [
+            {"user_id": user_id_str},
+            {"user_id": ObjectId(user_id_str) if ObjectId.is_valid(user_id_str) else None},
+        ]
+    }
+    if device_id:
+        query["device_id"] = device_id
+    delete_many_fn = getattr(db.push_tokens, "delete_many", None)
+    if callable(delete_many_fn):
+        await delete_many_fn(query)
+    else:
+        await db.push_tokens.delete_one(query)
+    return {"message": "Push token removed."}

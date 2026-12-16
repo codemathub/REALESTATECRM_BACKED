@@ -19,8 +19,14 @@ class UserResponse(BaseModel):
     role: str
     account_status: str
     password_reset_requested: Optional[bool] = False
+    must_change_password: Optional[bool] = False
     last_login_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: Optional[str] = None
+    new_password: str = Field(..., min_length=6, description="New password (minimum 6 characters)")
 
 
 class AdminPasswordResetRequestBody(BaseModel):

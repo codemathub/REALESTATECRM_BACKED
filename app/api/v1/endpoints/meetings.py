@@ -121,7 +121,7 @@ async def schedule_meeting(
     if actor_role == "executive":
         owner_id = enquiry.get("claimed_by") or enquiry.get("assigned_to")
         if owner_id and owner_id != actor_id:
-            raise HTTPException(status_code=403, detail="This enquiry is locked to another executive")
+            raise HTTPException(status_code=403, detail="This enquiry is assigned to another Executive.")
 
     enq_id = enquiry["enquiry_id"]
     prop_id = "OTHER" if is_outside_prop else prop["property_id"]
@@ -134,7 +134,7 @@ async def schedule_meeting(
     if incomplete_visit:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Cannot schedule a meeting while Visit {incomplete_visit['visit_id']} is still active/incomplete for this lead.",
+            detail="Cannot schedule a meeting while a visit is still active for this customer. Please complete or cancel the visit first.",
         )
 
     # Duplicate Meeting Guard: cannot schedule >1 active meeting for the same property and same customer/enquiry
@@ -155,7 +155,7 @@ async def schedule_meeting(
     if existing:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"An active meeting ({existing['id']}) is already scheduled for this customer and property.",
+            detail="An active meeting is already scheduled for this customer and property.",
         )
 
     now = datetime.now(timezone.utc)
@@ -163,7 +163,7 @@ async def schedule_meeting(
     if sched_utc < now - timedelta(minutes=2):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot schedule a meeting in the past. Please choose a current or future date/time.",
+            detail="You cannot schedule a meeting for a past date or time. Please choose a future date and time.",
         )
     resp_uid = payload.responsible_user_id or str(current_user["_id"])
     await check_assignee_time_conflict(db, resp_uid, sched_utc)
@@ -271,7 +271,15 @@ async def reschedule_meeting(
         raise HTTPException(status_code=404, detail="Meeting not found")
     canonical_id = meeting["id"]
     if meeting.get("status") in ("deal_closed", "meeting_fail", "cancelled"):
-        raise HTTPException(status_code=400, detail="Cannot reschedule a completed or cancelled meeting")
+        _st = meeting.get("status")
+        _msg = (
+            "This meeting has already been marked successful."
+            if _st == "deal_closed"
+            else "This meeting has already been marked unsuccessful."
+            if _st == "meeting_fail"
+            else "This meeting has already been cancelled."
+        )
+        raise HTTPException(status_code=400, detail=_msg)
 
     actor_id = str(current_user["_id"])
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
@@ -280,20 +288,20 @@ async def reschedule_meeting(
     if actor_role == "field_executive":
         raise HTTPException(
             status_code=403,
-            detail="Field Executives cannot reschedule or modify assigned meetings; please notify the Executive with notes.",
+            detail="Field Executives cannot change assigned meetings. Please inform the assigned Executive and add your notes.",
         )
     if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id and meeting.get("responsible_user_id") != actor_id:
         enq = await get_enquiry_doc(db, meeting["enquiry_id"])
         owner_id = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to")
         if owner_id != actor_id:
-            raise HTTPException(status_code=403, detail="Only the executive handling this enquiry/meeting or Admin can reschedule it")
+            raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can reschedule this meeting.")
 
     now = datetime.now(timezone.utc)
     new_sched_utc = ensure_utc(payload.scheduled_at)
     if new_sched_utc < now - timedelta(minutes=2):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot reschedule a meeting to a past date/time.",
+            detail="You cannot reschedule a meeting to a past date or time.",
         )
     await check_assignee_time_conflict(db, meeting.get("responsible_user_id"), new_sched_utc, exclude_meeting_id=canonical_id)
     new_count = int(meeting.get("rescheduled_count", 0)) + 1
@@ -369,7 +377,23 @@ async def complete_meeting(
         raise HTTPException(status_code=404, detail="Meeting not found")
     canonical_id = meeting["id"]
     if meeting.get("status") in ("deal_closed", "meeting_fail", "cancelled"):
-        raise HTTPException(status_code=400, detail="Meeting is already completed")
+        _st = meeting.get("status")
+        _msg = (
+            "This meeting has already been marked successful."
+            if _st == "deal_closed"
+            else "This meeting has already been marked unsuccessful."
+            if _st == "meeting_fail"
+            else "This meeting has already been cancelled."
+        )
+        raise HTTPException(status_code=400, detail=_msg)
+
+    sched_dt = ensure_utc(meeting.get("scheduled_at"))
+    now_dt = datetime.now(timezone.utc)
+    if sched_dt and sched_dt > now_dt:
+        raise HTTPException(
+            status_code=400,
+            detail="You can mark this meeting as completed only after its scheduled time.",
+        )
 
     actor_id = str(current_user["_id"])
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
@@ -378,27 +402,27 @@ async def complete_meeting(
     if actor_role == "field_executive":
         raise HTTPException(
             status_code=403,
-            detail="Field Executives cannot reschedule or modify assigned meetings; please notify the Executive with notes.",
+            detail="Field Executives cannot change assigned meetings. Please inform the assigned Executive and add your notes.",
         )
     if actor_role == "executive" and meeting.get("scheduled_by_id") != actor_id and meeting.get("responsible_user_id") != actor_id:
         enq = await get_enquiry_doc(db, meeting["enquiry_id"])
         owner_id = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to")
         if owner_id != actor_id:
-            raise HTTPException(status_code=403, detail="Only the executive handling this enquiry/meeting or Admin can complete it")
+            raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can complete this meeting.")
 
     if payload.outcome == "meeting_fail" and not (payload.reason and payload.reason.strip()):
-        raise HTTPException(status_code=400, detail="Please enter a reason when marking a meeting as failed")
+        raise HTTPException(status_code=400, detail="Please enter a reason before marking this meeting as unsuccessful.")
     if payload.outcome in ("meeting_followup", "deal_closed") and not (payload.notes and len(payload.notes.strip()) >= 3):
-        raise HTTPException(status_code=400, detail="Meeting notes (what happened in the meeting) are mandatory.")
+        raise HTTPException(status_code=400, detail="Please add meeting notes before completing this action (at least 3 characters).")
     if payload.outcome == "deal_closed" and payload.token_amount is None and not (payload.token_notes and payload.token_notes.strip()):
-        raise HTTPException(status_code=400, detail="Token details (amount or token notes) are required when marking a meeting successful.")
+        raise HTTPException(status_code=400, detail="Please enter the token amount or token details before marking this meeting as successful.")
 
     now = datetime.now(timezone.utc)
     sched_at = ensure_utc(meeting.get("scheduled_at")) if meeting.get("scheduled_at") else None
     if sched_at and now < sched_at:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot complete a meeting before its scheduled time. Please wait until the scheduled time or reschedule.",
+            detail="You can mark this meeting as completed only after its scheduled time.",
         )
 
     updated = await db.meetings.find_one_and_update(
@@ -526,18 +550,26 @@ async def notify_executive_from_meeting(
         raise HTTPException(status_code=404, detail="Meeting not found")
     canonical_id = meeting["id"]
     if meeting.get("status") in ("deal_closed", "meeting_fail", "cancelled"):
-        raise HTTPException(status_code=400, detail="Meeting is already completed or cancelled")
+        _st = meeting.get("status")
+        _msg = (
+            "This meeting has already been marked successful."
+            if _st == "deal_closed"
+            else "This meeting has already been marked unsuccessful."
+            if _st == "meeting_fail"
+            else "This meeting has already been cancelled."
+        )
+        raise HTTPException(status_code=400, detail=_msg)
 
     actor_id = str(current_user["_id"])
     actor_name = current_user.get("full_name") or current_user.get("email") or "Field Executive"
     actor_role = current_user.get("role", "field_executive")
 
     if str(meeting.get("responsible_user_id") or "") != actor_id:
-        raise HTTPException(status_code=403, detail="You can only send notes for meetings assigned to you")
+        raise HTTPException(status_code=403, detail="You can only send notes for meetings assigned to you.")
 
     clean_notes = payload.notes.strip()
     if len(clean_notes) < 3:
-        raise HTTPException(status_code=400, detail="Please enter meeting notes before notifying the Executive.")
+        raise HTTPException(status_code=400, detail="Please add meeting notes before notifying the Executive (at least 3 characters).")
 
     now = datetime.now(timezone.utc)
     updated = await db.meetings.find_one_and_update(

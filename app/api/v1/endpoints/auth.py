@@ -24,6 +24,7 @@ from backend.app.schemas.auth import (
     TokenResponse,
     RefreshTokenRequest,
     UserResponse,
+    ChangePasswordRequest,
     ActivateAccountRequest,
     ValidateTokenResponse,
     PasswordResetRequest,
@@ -53,25 +54,25 @@ async def login(req: LoginRequest, request: Request):
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
+            detail="Incorrect email or password. Please try again.",
         )
 
     if user.get("account_status") != "active":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Account is {user.get('account_status')}. Please check your invitation email or contact Admin.",
+            detail="Your account is not active yet. Please contact your Admin.",
         )
 
     if not user.get("password_hash") or not verify_password(req.password, user["password_hash"]):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
+            detail="Incorrect email or password. Please try again.",
         )
 
     if (req.platform or "").strip().lower() == "web" and user.get("role") != "super_admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only Super Admin can sign in on the Web portal. Please use the Mobile App.",
+            detail="Only Super Admins can access the Web Admin Portal. Please use the mobile app.",
         )
 
     # Create tracked device session (PRD Section 3.5)
@@ -128,6 +129,7 @@ async def login(req: LoginRequest, request: Request):
             mobile=user.get("mobile"),
             role=user["role"],
             account_status=user["account_status"],
+            must_change_password=bool(user.get("must_change_password", False)) and user.get("role") != "super_admin",
             last_login_at=datetime.now(timezone.utc),
             created_at=user.get("created_at") or datetime.now(timezone.utc),
         ),
@@ -592,6 +594,7 @@ async def authorize_password_reset(
             "$set": {
                 "password_hash": hashed,
                 "password_reset_requested": False,
+                "must_change_password": True,
                 "updated_at": now,
             }
         },
@@ -712,6 +715,70 @@ async def get_me(user: dict = Depends(get_current_user)):
         mobile=user.get("mobile"),
         role=user["role"],
         account_status=user["account_status"],
+        must_change_password=bool(user.get("must_change_password", False)) and user.get("role") != "super_admin",
         last_login_at=user.get("last_login_at"),
         created_at=user.get("created_at") or datetime.now(timezone.utc),
+    )
+
+
+@router.post("/change-password", response_model=UserResponse, summary="Change own password (first-time setup or after reset)")
+async def change_own_password(
+    req: ChangePasswordRequest,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    db = get_database()
+    if len((req.new_password or "").strip()) < 6:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must be at least 6 characters long.",
+        )
+
+    must_change = bool(user.get("must_change_password", False))
+    if not must_change:
+        if not req.current_password or not verify_password(req.current_password, user.get("password_hash", "")):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Please enter your current password correctly.",
+            )
+
+    if verify_password(req.new_password, user.get("password_hash", "")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please choose a password different from your temporary password.",
+        )
+
+    now = datetime.now(timezone.utc)
+    new_hash = get_password_hash(req.new_password)
+    await db.users.update_one(
+        {"_id": user["_id"]},
+        {
+            "$set": {
+                "password_hash": new_hash,
+                "must_change_password": False,
+                "updated_at": now,
+            }
+        },
+    )
+
+    await log_audit_event(
+        actor_id=str(user["_id"]),
+        actor_role=user["role"],
+        event_type="auth.password_changed",
+        entity_type="user",
+        entity_id=str(user["_id"]),
+        diff={"forced_change": must_change},
+        request=request,
+    )
+
+    return UserResponse(
+        id=str(user["_id"]),
+        full_name=user["full_name"],
+        email=user["email"],
+        mobile=user.get("mobile"),
+        role=user["role"],
+        account_status=user["account_status"],
+        must_change_password=False,
+        last_login_at=user.get("last_login_at"),
+        created_at=user.get("created_at") or now,
     )

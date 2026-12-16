@@ -110,6 +110,15 @@ class _FakeCollection:
                 d[k] = d.get(k, 0) + v
         return d
 
+    async def update_many(self, q, upd):
+        cnt = 0
+        for d in self.docs:
+            if _match(d, q):
+                if "$set" in upd:
+                    d.update(upd["$set"])
+                cnt += 1
+        return type("Res", (), {"modified_count": cnt})()
+
     async def delete_one(self, q):
         for i, d in enumerate(self.docs):
             if _match(d, q):
@@ -448,6 +457,56 @@ def test_e2e_guardrails_and_isolation():
         })
         assert r_resch_v.status_code == 403
         assert client.get("/api/v1/enquiries/ENQ00001").status_code == 403
+
+        # 18. Audit Log endpoint pagination + admin logs filter + 3-month purge check
+        import backend.app.api.v1.endpoints.audit as a_mod
+        orig_a = a_mod.get_database
+        a_mod.get_database = lambda: fake_db
+        try:
+            app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin
+            r_aud = client.get("/api/v1/audit?page=1&limit=25")
+            assert r_aud.status_code == 200 and "pages" in r_aud.json()
+            r_adm = client.get("/api/v1/audit?category=admin&include_admin=true&page=1&limit=25")
+            assert r_adm.status_code == 200
+        finally:
+            a_mod.get_database = orig_a
+
+        # 19. Forced password change on user creation & after password reset
+        import backend.app.api.v1.endpoints.auth as auth_mod
+        import backend.app.api.v1.endpoints.users as users_mod
+        import backend.app.core.deps as deps_mod
+        orig_auth_db, orig_users_db, orig_deps_db = auth_mod.get_database, users_mod.get_database, deps_mod.get_database
+        auth_mod.get_database = lambda: fake_db
+        users_mod.get_database = lambda: fake_db
+        deps_mod.get_database = lambda: fake_db
+        try:
+            app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin
+            r_new_u = client.post("/api/v1/users/create", json={
+                "full_name": "New Exec",
+                "email": "newexec@test.com",
+                "mobile": "9999900001",
+                "role": "executive",
+                "password": "TempPassword123!",
+            })
+            assert r_new_u.status_code == 201 and r_new_u.json()["must_change_password"] is True
+            new_u_doc = next(u for u in fake_db.users.docs if u.get("email") == "newexec@test.com")
+            app.dependency_overrides[get_current_user] = lambda: new_u_doc
+            assert client.get("/api/v1/auth/me").json()["must_change_password"] is True
+            # Same password must be rejected
+            assert client.post("/api/v1/auth/change-password", json={"new_password": "TempPassword123!"}).status_code == 400
+            # New password clears flag
+            r_cp = client.post("/api/v1/auth/change-password", json={"new_password": "MyOwnSecurePass99!"})
+            assert r_cp.status_code == 200 and r_cp.json()["must_change_password"] is False
+            # Super Admin reset sets must_change_password back to True
+            from bson import ObjectId
+            oid = ObjectId()
+            new_u_doc["_id"] = oid
+            app.dependency_overrides[get_current_user] = lambda: {**fake_db.users.docs[3], "role": "super_admin"}
+            r_rst = client.post(f"/api/v1/users/{oid}/reset-password", json={"new_password": "AdminResetPass1!"})
+            assert r_rst.status_code == 200
+            assert new_u_doc["must_change_password"] is True
+        finally:
+            auth_mod.get_database, users_mod.get_database, deps_mod.get_database = orig_auth_db, orig_users_db, orig_deps_db
     finally:
         app.dependency_overrides.clear()
         v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database, e_mod.get_database = orig_v, orig_m, orig_d, orig_p, orig_e

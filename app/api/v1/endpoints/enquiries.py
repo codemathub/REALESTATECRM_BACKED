@@ -998,7 +998,7 @@ async def get_enquiry_timeline(
 
         details = act.get("details", {})
         changed_fields = details.get("updated_fields")
-        desc = details.get("reason") or details.get("notes") or (
+        desc = details.get("message") or details.get("remarks") or details.get("reason") or details.get("notes") or (
             f"Changed from {details.get('old_status')} to {details.get('new_status')}" if "new_status" in details
             else f"Updated: {', '.join(changed_fields)}" if changed_fields
             else f"Reassigned from {details.get('from')} to {details.get('to')}" if "from" in details and "to" in details

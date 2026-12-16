@@ -305,7 +305,7 @@ async def complete_task(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
     if str(doc.get("assigned_to") or "") != user_id_str:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the assigned person can complete this task.")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the staff member assigned to this task can mark it as completed.")
 
     updated = await db.tasks.find_one_and_update(
         {"_id": doc["_id"]},
@@ -561,7 +561,14 @@ async def dismiss_all_announcements(
 ):
     db = get_database()
     uid = str(current_user["_id"])
-    await db.announcements.update_many({}, {"$addToSet": {"dismissed_by": uid}})
+    await db.announcements.update_many(
+        {"dismissed_by": {"$ne": uid}},
+        {"$addToSet": {"dismissed_by": uid}},
+    )
+    await db.notifications.update_many(
+        {"user_id": uid, "entity_type": "announcement", "is_read": False},
+        {"$set": {"is_read": True}},
+    )
     return {"status": "dismissed_all"}
 
 

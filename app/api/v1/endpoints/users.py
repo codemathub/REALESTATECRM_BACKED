@@ -75,7 +75,7 @@ async def create_user_direct(
         if req.role not in ["executive", "field_executive"]:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admins can only create Executive or Field Executive accounts. Only Super Admin can create Admin accounts.",
+                detail="Admins can only add Executives and Field Executives. Only Super Admins can add Admin accounts.",
             )
     else:
         if req.role not in ["admin", "executive", "field_executive"]:
@@ -102,6 +102,7 @@ async def create_user_direct(
         "role": req.role,
         "account_status": "active",
         "password_hash": hashed_pwd,
+        "must_change_password": True,
         "created_by": current_user["_id"],
         "created_at": now,
         "updated_at": now,
@@ -128,6 +129,7 @@ async def create_user_direct(
         mobile=user_doc.get("mobile"),
         role=user_doc["role"],
         account_status="active",
+        must_change_password=True,
         created_at=now,
     )
 
@@ -414,6 +416,7 @@ async def super_admin_reset_password(
                 "password_hash": hashed_pwd,
                 "account_status": "active",
                 "password_reset_requested": False,
+                "must_change_password": True,
                 "updated_at": now,
             }
         },

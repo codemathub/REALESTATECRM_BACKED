@@ -92,7 +92,9 @@ async def create_followup(
     """
     db = get_database()
     if (current_user.get("role") or "").lower() == "field_executive":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot create or manage follow-ups.")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot manage follow-ups. Please contact your assigned Executive.")
+    if not payload.notes or len(payload.notes.strip()) < 2:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please add follow-up notes (at least 2 characters).")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
@@ -356,7 +358,7 @@ async def _assert_followup_access(db, doc: dict, current_user: dict) -> None:
     if user_role in ("super_admin", "admin"):
         return
     if user_role == "field_executive":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot access follow-ups.")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot manage follow-ups. Please contact your assigned Executive.")
     user_id_str = str(current_user["_id"])
     if str(doc.get("responsible_employee") or "") == user_id_str or str(doc.get("created_by") or "") == user_id_str:
         return
@@ -398,7 +400,9 @@ async def complete_followup(
     """
     db = get_database()
     if (current_user.get("role") or "").lower() == "field_executive":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot create or manage follow-ups.")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot manage follow-ups. Please contact your assigned Executive.")
+    if not payload.notes or len(payload.notes.strip()) < 2:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please add follow-up notes (at least 2 characters).")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
@@ -406,6 +410,13 @@ async def complete_followup(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Follow-up '{followup_id}' not found.")
     await _assert_followup_access(db, doc, current_user)
+
+    sched_dt = ensure_utc(doc.get("scheduled_at"))
+    if sched_dt and sched_dt > now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You can mark this follow-up as completed only after its scheduled date and time.",
+        )
 
     updated_doc = await db.followups.find_one_and_update(
         {"_id": doc["_id"]},
@@ -480,7 +491,9 @@ async def reschedule_followup(
     """Reschedule follow-up with mandatory reason."""
     db = get_database()
     if (current_user.get("role") or "").lower() == "field_executive":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot create or manage follow-ups.")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot manage follow-ups. Please contact your assigned Executive.")
+    if not payload.notes or len(payload.notes.strip()) < 2:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please add follow-up notes (at least 2 characters).")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
@@ -536,7 +549,9 @@ async def cancel_followup(
     """Cancel follow-up with mandatory reason."""
     db = get_database()
     if (current_user.get("role") or "").lower() == "field_executive":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot create or manage follow-ups.")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot manage follow-ups. Please contact your assigned Executive.")
+    if not payload.notes or len(payload.notes.strip()) < 2:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please add follow-up notes (at least 2 characters).")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
@@ -599,7 +614,9 @@ async def add_followup_note(
     """
     db = get_database()
     if (current_user.get("role") or "").lower() == "field_executive":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot create or manage follow-ups.")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot manage follow-ups. Please contact your assigned Executive.")
+    if not payload.notes or len(payload.notes.strip()) < 2:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please add follow-up notes (at least 2 characters).")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
     author_name = current_user.get("full_name") or current_user.get("email") or "Agent"

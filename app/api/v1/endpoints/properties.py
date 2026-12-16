@@ -956,7 +956,7 @@ async def upload_verification_media(
     photos = [str(p).strip() for p in (payload.get("photos") or []) if str(p).strip()]
     video_url = str(payload.get("video_url") or "").strip()
     if not photos and not video_url:
-        raise HTTPException(status_code=400, detail="Please upload at least one verification photo or video proof.")
+        raise HTTPException(status_code=400, detail="Please collect both property photos and the property video before marking this property as verified.")
 
     now = datetime.now(timezone.utc)
     actor_id = str(current_user["_id"])

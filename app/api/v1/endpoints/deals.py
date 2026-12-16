@@ -137,7 +137,7 @@ async def update_deal_checklist(
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
-        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
+        raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
 
     now = datetime.now(timezone.utc)
     update_fields: Dict[str, Any] = {"updated_at": now}
@@ -194,13 +194,13 @@ async def finalize_deal(
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
-        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
+        raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
 
     if deal.get("deal_stage") == "closed":
         return serialize_deal(deal)
 
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
-        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can finalize this deal")
+        raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
 
     # Guard 5: Strictly block moving to Closed Deal unless 100% of required docs are uploaded/verified
     req_docs = [
@@ -345,7 +345,7 @@ async def void_deal_tenure(
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
-        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
+        raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
 
     now = datetime.now(timezone.utc)
     actor_id = str(current_user["_id"])
@@ -437,7 +437,7 @@ async def request_deal_abort(
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
-        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
+        raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
     if deal.get("deal_stage") in ("closed", "aborted", "voided"):
         raise HTTPException(status_code=400, detail=f"Cannot request abort on a deal in stage '{deal.get('deal_stage')}'.")
 
@@ -483,7 +483,7 @@ async def decide_deal_abort(
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
-        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
+        raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
 
     now = datetime.now(timezone.utc)
     actor_id = str(current_user["_id"])
@@ -551,7 +551,7 @@ async def delete_deal(
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
-        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can update this deal")
+        raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
 
     await db.deals.delete_one({"deal_id": deal["deal_id"]})
     actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"
@@ -699,14 +699,14 @@ async def get_deal_timeline(
 ):
     role = current_user.get("role", "executive")
     if role == "field_executive":
-        raise HTTPException(status_code=403, detail="Field Executives cannot view deal timelines")
+        raise HTTPException(status_code=403, detail="Field Executives cannot access deal history.")
     db = get_database()
     canonical_id = deal_id.strip().upper()
     deal = await db.deals.find_one({"deal_id": canonical_id})
     if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
     if role == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
-        raise HTTPException(status_code=403, detail="Only Admin or the assigned Executive can view this deal timeline")
+        raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
 
     enq_id = deal.get("enquiry_id")
     prop_id = deal.get("property_id")
