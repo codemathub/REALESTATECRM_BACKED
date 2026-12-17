@@ -432,8 +432,6 @@ async def complete_followup(
     db = get_database()
     if (current_user.get("role") or "").lower() == "field_executive":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot manage follow-ups. Please contact your assigned Executive.")
-    if not payload.notes or len(payload.notes.strip()) < 2:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please add follow-up notes (at least 2 characters).")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
@@ -530,8 +528,6 @@ async def reschedule_followup(
     db = get_database()
     if (current_user.get("role") or "").lower() == "field_executive":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot manage follow-ups. Please contact your assigned Executive.")
-    if not payload.notes or len(payload.notes.strip()) < 2:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please add follow-up notes (at least 2 characters).")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
@@ -590,8 +586,6 @@ async def cancel_followup(
     db = get_database()
     if (current_user.get("role") or "").lower() == "field_executive":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot manage follow-ups. Please contact your assigned Executive.")
-    if not payload.notes or len(payload.notes.strip()) < 2:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please add follow-up notes (at least 2 characters).")
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
