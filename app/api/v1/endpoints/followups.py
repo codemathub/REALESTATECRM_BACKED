@@ -108,6 +108,21 @@ async def create_followup(
         if not prop:
             raise HTTPException(status_code=404, detail=f"Property '{payload.property_id}' not found.")
         prop_label = prop.get("display_prop_id") or f"{prop.get('society_name', '')} ({prop['property_id']})"
+        sched_utc = ensure_utc(payload.scheduled_at)
+        if sched_utc:
+            dup_fu = await db.followups.find_one({
+                "property_id": prop["property_id"],
+                "status": "scheduled",
+                "scheduled_at": {
+                    "$gte": sched_utc - timedelta(minutes=15),
+                    "$lte": sched_utc + timedelta(minutes=15),
+                },
+            })
+            if dup_fu:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A follow-up is already scheduled for this property around this time. Please refresh to see the latest follow-ups.",
+                )
         doc = {
             "followup_id": followup_id,
             "entity_type": "property",
@@ -148,6 +163,22 @@ async def create_followup(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Enquiry '{payload.enquiry_id}' not found.",
         )
+
+    sched_utc = ensure_utc(payload.scheduled_at)
+    if sched_utc:
+        dup_fu = await db.followups.find_one({
+            "enquiry_id": enquiry["enquiry_id"],
+            "status": "scheduled",
+            "scheduled_at": {
+                "$gte": sched_utc - timedelta(minutes=15),
+                "$lte": sched_utc + timedelta(minutes=15),
+            },
+        })
+        if dup_fu:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A follow-up is already scheduled for this customer around this time. Please refresh to see the latest follow-ups.",
+            )
 
     doc = {
         "followup_id": followup_id,
@@ -409,6 +440,8 @@ async def complete_followup(
     doc = await get_followup_doc(db, followup_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Follow-up '{followup_id}' not found.")
+    if doc.get("status") in ("completed", "cancelled"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This follow-up has already been {doc.get('status')}.")
     await _assert_followup_access(db, doc, current_user)
 
     sched_dt = ensure_utc(doc.get("scheduled_at"))
@@ -419,7 +452,7 @@ async def complete_followup(
         )
 
     updated_doc = await db.followups.find_one_and_update(
-        {"_id": doc["_id"]},
+        {"_id": doc["_id"], "status": {"$ne": "completed"}},
         {
             "$set": {
                 "status": "completed",
@@ -431,6 +464,11 @@ async def complete_followup(
         },
         return_document=ReturnDocument.AFTER,
     )
+    if not updated_doc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This follow-up has already been completed. Please refresh to see the latest follow-ups.",
+        )
 
     # Optional auto-creation of next scheduled follow-up
     if payload.next_followup_at:
@@ -500,6 +538,8 @@ async def reschedule_followup(
     doc = await get_followup_doc(db, followup_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Follow-up '{followup_id}' not found.")
+    if doc.get("status") in ("completed", "cancelled"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This follow-up has already been {doc.get('status')}.")
     await _assert_followup_access(db, doc, current_user)
 
     updated_doc = await db.followups.find_one_and_update(
@@ -558,6 +598,8 @@ async def cancel_followup(
     doc = await get_followup_doc(db, followup_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Follow-up '{followup_id}' not found.")
+    if doc.get("status") in ("completed", "cancelled"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This follow-up has already been {doc.get('status')}.")
     await _assert_followup_access(db, doc, current_user)
 
     updated_doc = await db.followups.find_one_and_update(
@@ -624,6 +666,8 @@ async def add_followup_note(
     doc = await get_followup_doc(db, followup_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Follow-up '{followup_id}' not found.")
+    if doc.get("status") in ("completed", "cancelled"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This follow-up has already been {doc.get('status')}.")
     await _assert_followup_access(db, doc, current_user)
 
     timestamp_str = now.strftime("%d %b %Y, %I:%M %p")

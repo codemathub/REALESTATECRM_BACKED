@@ -251,6 +251,8 @@ async def acknowledge_task(
 
     if str(doc.get("assigned_to") or "") != user_id_str:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the assigned person can accept or reply to this task.")
+    if doc.get("status") in ("acknowledged", "completed"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This task has already been {doc.get('status')}.")
 
     update_fields = {
         "status": "acknowledged",
@@ -306,6 +308,8 @@ async def complete_task(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
     if str(doc.get("assigned_to") or "") != user_id_str:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the staff member assigned to this task can mark it as completed.")
+    if doc.get("status") == "completed":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This task has already been completed.")
 
     updated = await db.tasks.find_one_and_update(
         {"_id": doc["_id"]},

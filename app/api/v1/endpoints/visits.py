@@ -177,6 +177,25 @@ async def create_visit(
                 detail="A visit is already scheduled for this customer and property. Please reschedule the existing visit instead.",
             )
 
+        # Guard 1b: Block visit scheduling if a Deal is in Closing or Closed for this customer + property
+        if enquiry.get("status") in ("deal_closed", "closing_initiated", "fulfilled") or prop.get("status") in ("rented", "sold"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A deal is already in Closing or Closed for this customer and property. Scheduling is disabled unless the deal is aborted.",
+            )
+
+        # Guard 1c: Block visit scheduling if an active Meeting is already scheduled for this customer + property
+        active_meeting = await db.meetings.find_one({
+            "enquiry_id": enquiry["enquiry_id"],
+            "property_id": prop["property_id"],
+            "status": {"$in": ["scheduled", "confirmed", "rescheduled", "meeting_followup"]},
+        })
+        if active_meeting:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An active meeting is already scheduled for this customer and property. You cannot schedule a new visit while the meeting is active.",
+            )
+
     user_role = current_user.get("role", "executive")
     user_id_str = str(current_user["_id"])
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
@@ -516,6 +535,47 @@ async def _assert_visit_access(db, doc: dict, current_user: dict, action: str = 
     )
 
 
+@router.get("/busy-slots")
+async def get_busy_slots(
+    date: str = Query(..., description="YYYY-MM-DD local date"),
+    assignee_id: Optional[str] = Query(None, description="Executive or Field Executive user ID"),
+    current_user: dict = Depends(get_current_user),
+):
+    """Return active visit and meeting timestamps for an assignee on a given date."""
+    db = get_database()
+    uid = (assignee_id or str(current_user["_id"])).strip()
+    try:
+        day_start = datetime.strptime(date.strip()[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc) - timedelta(hours=6)
+        day_end = day_start + timedelta(hours=36)
+    except Exception:
+        return {"busy_times": []}
+
+    v_docs = await db.visits.find(
+        {
+            "assigned_to": uid,
+            "status": {"$in": ["scheduled", "confirmed", "rescheduled", "claimed"]},
+            "scheduled_at": {"$gte": day_start, "$lte": day_end},
+        },
+        {"scheduled_at": 1},
+    ).to_list(length=100)
+
+    m_docs = await db.meetings.find(
+        {
+            "responsible_user_id": uid,
+            "status": {"$in": ["scheduled", "rescheduled"]},
+            "scheduled_at": {"$gte": day_start, "$lte": day_end},
+        },
+        {"scheduled_at": 1},
+    ).to_list(length=100)
+
+    busy = []
+    for d in [*v_docs, *m_docs]:
+        dt = ensure_utc(d.get("scheduled_at"))
+        if dt:
+            busy.append(dt.isoformat())
+    return {"busy_times": busy}
+
+
 @router.get("/{visit_id}", response_model=VisitResponse)
 async def get_visit(
     visit_id: str,
@@ -617,6 +677,8 @@ async def complete_visit(
     doc = await get_visit_doc(db, visit_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+    if doc.get("status") in ("completed", "cancelled"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This visit has already been {doc.get('status')}.")
 
     if not (payload.outcome and payload.outcome.strip()):
         raise HTTPException(
@@ -804,8 +866,9 @@ async def reschedule_visit(
     doc = await get_visit_doc(db, visit_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
-
     await _assert_visit_access(db, doc, current_user, action="reschedule")
+    if doc.get("status") in ("completed", "cancelled"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This visit has already been {doc.get('status')}.")
 
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
@@ -876,6 +939,8 @@ async def cancel_visit(
     doc = await get_visit_doc(db, visit_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+    if doc.get("status") in ("completed", "cancelled"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This visit has already been {doc.get('status')}.")
 
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
@@ -939,6 +1004,8 @@ async def reassign_visit(
     doc = await get_visit_doc(db, visit_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+    if doc.get("status") in ("completed", "cancelled"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This visit has already been {doc.get('status')}.")
 
     actor_name = current_user.get("full_name") or current_user.get("email") or "User"
     actor_role = current_user.get("role", "executive")
@@ -1267,6 +1334,8 @@ async def confirm_visit(
     doc = await get_visit_doc(db, visit_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit '{visit_id}' not found.")
+    if doc.get("status") in ("completed", "cancelled"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This visit has already been {doc.get('status')}.")
 
     updated_doc = await db.visits.find_one_and_update(
         {"_id": doc["_id"]},

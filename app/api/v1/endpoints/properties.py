@@ -77,6 +77,31 @@ async def _notify_admin_15day_pending(db, prop_doc: dict):
     )
 
 
+async def _ensure_location_in_master_data(db, location_name: Optional[str], actor_id: str) -> None:
+    """Auto-save custom/new location into master_data (category='location') so it appears in Inventory & Enquiries."""
+    loc = (location_name or "").strip()
+    if not loc or loc.lower() in ("other", "n/a", "na", "none"):
+        return
+    existing = await db.master_data.find_one({
+        "category": "location",
+        "value": {"$regex": f"^{re.escape(loc)}$", "$options": "i"},
+    })
+    if existing:
+        if not existing.get("is_active", True):
+            await db.master_data.update_one({"_id": existing["_id"]}, {"$set": {"is_active": True}})
+        return
+    now = datetime.now(timezone.utc)
+    await db.master_data.insert_one({
+        "category": "location",
+        "label": loc,
+        "value": loc,
+        "is_active": True,
+        "created_by": actor_id,
+        "created_at": now,
+        "updated_at": now,
+    })
+
+
 async def get_property_doc(db, property_id: str):
     """Fetch property by property_id or MongoDB _id."""
     clean = str(property_id).strip()
@@ -391,6 +416,7 @@ async def create_property(
         try:
             result = await db.properties.insert_one(doc)
             doc["_id"] = result.inserted_id
+            await _ensure_location_in_master_data(db, prop_in.location, str(current_user["_id"]))
 
             # Log audit event
             await log_activity(
@@ -503,7 +529,7 @@ async def add_property_note(
             "responsible_name": author_name,
             "notes": f"[{payload.category}] {payload.notes.strip()}",
             "status": "scheduled",
-            "outcome": "Owner Follow-up registered via mobile",
+            "outcome": "Owner Follow-up",
             "created_by": str(current_user["_id"]),
             "created_at": now,
             "updated_at": now,
@@ -580,6 +606,8 @@ async def update_property(
         {"property_id": property_id.upper()},
         {"$set": update_fields},
     )
+    if "location" in update_fields:
+        await _ensure_location_in_master_data(db, update_fields["location"], str(current_user["_id"]))
 
     updated_doc = await db.properties.find_one({"property_id": property_id.upper()})
 
@@ -1109,7 +1137,7 @@ async def update_verification_checklist(
                 v_links.pop(lk, None)
 
     checklist = dict(existing.get("verification_checklist") or {})
-    all_keys = ["photos_collected", "video_collected"] if actor_role == "executive" else ["photos_collected", "video_collected", "posted_listed"]
+    all_keys = ["photos_collected", "video_collected", "posted_listed"]
     required_keys = ["photos_collected", "video_collected"]
     changed = []
     for k in all_keys:
@@ -1172,6 +1200,60 @@ async def update_verification_checklist(
             entity_type="property",
             entity_id=existing["property_id"],
         )
+    await _notify_admin_15day_pending(db, updated)
+    return property_doc_to_response(updated)
+
+
+@router.patch("/{property_id}/policy", response_model=PropertyResponse)
+async def update_property_policy(
+    property_id: str,
+    payload: dict,
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
+):
+    """Allow both Admin and Executive to update 15-Day Policy plan & agreement status."""
+    db = get_database()
+    existing = await get_property_doc(db, property_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Property '{property_id}' not found.")
+
+    plan = str(payload.get("policy_plan") or ("15_days" if payload.get("enabled") else "none")).strip()
+    if plan not in ("none", "7_days", "15_days"):
+        raise HTTPException(status_code=400, detail="Invalid policy plan.")
+    signed = bool(payload.get("policy_agreement_signed", existing.get("policy_agreement_signed", False)))
+    if plan != "15_days":
+        signed = False
+
+    now = datetime.now(timezone.utc)
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = current_user.get("role", "executive")
+
+    set_fields: dict = {
+        "policy_plan": plan,
+        "policy_agreement_signed": signed,
+        "priority_status": "top_priority" if (plan == "15_days" and signed) else "normal",
+        "updated_at": now,
+        "updated_by": str(current_user["_id"]),
+    }
+    if plan == "15_days" and not existing.get("policy_start_date"):
+        set_fields["policy_start_date"] = now
+
+    await db.properties.update_one({"property_id": existing["property_id"]}, {"$set": set_fields})
+    updated = await db.properties.find_one({"property_id": existing["property_id"]})
+
+    await log_activity(
+        db=db,
+        event_type="policy.updated",
+        entity_type="property",
+        entity_id=existing["property_id"],
+        actor_id=str(current_user["_id"]),
+        actor_name=actor_name,
+        actor_role=actor_role,
+        details={
+            "policy_plan": plan,
+            "policy_agreement_signed": signed,
+            "message": f"{actor_name} updated 15-Day Policy to {'Active' if plan == '15_days' else 'Off'}" + (" (Agreement Signed)" if signed else ""),
+        },
+    )
     await _notify_admin_15day_pending(db, updated)
     return property_doc_to_response(updated)
 

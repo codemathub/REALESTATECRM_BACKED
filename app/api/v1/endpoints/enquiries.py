@@ -164,7 +164,7 @@ async def list_enquiries(
         st_vals = [s.strip() for s in status.split(",") if s.strip()]
         query["status"] = {"$in": st_vals} if len(st_vals) > 1 else st_vals[0]
     elif active_only:
-        query["status"] = {"$nin": ["deal_closed", "aborted", "cancelled", "lost", "archived"]}
+        query["status"] = {"$nin": ["closing", "closing_initiated", "fulfilled", "deal_closed", "aborted", "cancelled", "lost", "archived"]}
     if priority:
         pr_vals = [p.strip().lower() for p in priority.split(",") if p.strip()]
         query["priority"] = {"$in": pr_vals} if len(pr_vals) > 1 else pr_vals[0]
@@ -287,6 +287,29 @@ async def create_enquiry(
     result = await db.enquiries.insert_one(doc)
     doc["_id"] = result.inserted_id
 
+    for loc in (enq_in.preferred_locations or []):
+        clean_loc = (loc or "").strip()
+        if clean_loc and clean_loc.lower() not in ("other", "n/a", "na", "none"):
+            exists_loc = await db.master_data.find_one({
+                "category": "location",
+                "value": {"$regex": f"^{re.escape(clean_loc)}$", "$options": "i"},
+            })
+            if not exists_loc:
+                await db.master_data.insert_one({
+                    "category": "location",
+                    "label": clean_loc,
+                    "value": clean_loc,
+                    "is_active": True,
+                    "created_by": str(current_user["_id"]),
+                    "created_at": now,
+                    "updated_at": now,
+                })
+    if enq_in.lead_source_other:
+        await db.customers.update_one(
+            {"customer_id": doc["customer_id"]},
+            {"$set": {"lead_source_other": enq_in.lead_source_other, "updated_at": now}},
+        )
+
     if not doc.get("is_locked"):
         await broadcast_notification(
             db=db,
@@ -309,10 +332,10 @@ async def create_enquiry(
         )
     doc["_id"] = result.inserted_id
 
-    # Broadcast notification to admins and staff
+    # Broadcast notification to admins only (executives get targeted or open-pool notifications above)
     await broadcast_notification(
         db=db,
-        target_roles=["super_admin", "admin", "executive"],
+        target_roles=["super_admin", "admin"],
         title=f"New Enquiry: {customer.get('name')} • {enq_in.looking_for}",
         body=f"Budget: ₹{enq_in.budget_min:,.0f} - ₹{enq_in.budget_max:,.0f} | Loc: {', '.join(enq_in.preferred_locations[:2]) if enq_in.preferred_locations else 'Any'}",
         notification_type="lead_assigned",
@@ -363,6 +386,11 @@ async def get_enquiry(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
     if role == "executive" and not _can_executive_access_enquiry(doc, str(current_user["_id"])):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This enquiry is assigned to another executive.")
+    if doc.get("status") in ("deal_closed", "aborted", "closing") and role != "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This enquiry is already {str(doc.get('status')).replace('_', ' ')} and cannot be modified.",
+        )
     active_m_cnt = await db.meetings.count_documents({
         "enquiry_id": doc["enquiry_id"],
         "status": {"$in": ["scheduled", "confirmed", "rescheduled", "meeting_followup"]},
@@ -541,6 +569,24 @@ async def update_enquiry(
     await db.enquiries.update_one({"enquiry_id": doc["enquiry_id"]}, {"$set": update_fields})
     updated = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]})
 
+    for loc in (update_fields.get("preferred_locations") or []):
+        clean_loc = (loc or "").strip()
+        if clean_loc and clean_loc.lower() not in ("other", "n/a", "na", "none"):
+            exists_loc = await db.master_data.find_one({
+                "category": "location",
+                "value": {"$regex": f"^{re.escape(clean_loc)}$", "$options": "i"},
+            })
+            if not exists_loc:
+                await db.master_data.insert_one({
+                    "category": "location",
+                    "label": clean_loc,
+                    "value": clean_loc,
+                    "is_active": True,
+                    "created_by": str(current_user["_id"]),
+                    "created_at": now,
+                    "updated_at": now,
+                })
+
     changed_summary = {}
     for k, new_val in update_fields.items():
         if k not in ("updated_at", "updated_by"):
@@ -578,6 +624,11 @@ async def change_enquiry_status(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
     if role == "executive" and not _can_executive_access_enquiry(doc, str(current_user["_id"])):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This enquiry is assigned to another executive.")
+    if doc.get("status") in ("deal_closed", "aborted", "closing") and role != "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This enquiry is already {str(doc.get('status')).replace('_', ' ')} and cannot be modified.",
+        )
 
     now = datetime.now(timezone.utc)
     update_doc: dict = {
@@ -740,6 +791,8 @@ async def close_enquiry_deal(
         {
             "$set": {
                 "status": "closing",
+                "has_active_meeting": False,
+                "active_meeting_count": 0,
                 "closed_at": now,
                 "deal_id": deal_id,
                 "closed_property_id": deal_doc["property_id"],
@@ -966,6 +1019,11 @@ async def get_enquiry_timeline(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
     if role == "executive" and not _can_executive_access_enquiry(doc, str(current_user["_id"])):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This enquiry is assigned to another executive.")
+    if doc.get("status") in ("deal_closed", "aborted", "closing") and role != "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This enquiry is already {str(doc.get('status')).replace('_', ' ')} and cannot be modified.",
+        )
 
     # Pre-fetch users to resolve real human names (never generic "Field Executive" or "Staff Member")
     users_list = await db.users.find({}).to_list(200)

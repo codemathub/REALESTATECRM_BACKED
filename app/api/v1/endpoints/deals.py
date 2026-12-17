@@ -138,6 +138,8 @@ async def update_deal_checklist(
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
         raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
+    if deal.get("deal_stage") in ("aborted", "voided"):
+        raise HTTPException(status_code=400, detail=f"This deal is already {deal.get('deal_stage')}.")
 
     now = datetime.now(timezone.utc)
     update_fields: Dict[str, Any] = {"updated_at": now}
@@ -195,12 +197,16 @@ async def finalize_deal(
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
         raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
+    if deal.get("deal_stage") in ("aborted", "voided"):
+        raise HTTPException(status_code=400, detail=f"This deal is already {deal.get('deal_stage')}.")
 
     if deal.get("deal_stage") == "closed":
         return serialize_deal(deal)
 
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
         raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
+    if deal.get("deal_stage") in ("aborted", "voided"):
+        raise HTTPException(status_code=400, detail=f"This deal is already {deal.get('deal_stage')}.")
 
     # Guard 5: Strictly block moving to Closed Deal unless 100% of required docs are uploaded/verified
     req_docs = [
@@ -237,7 +243,24 @@ async def finalize_deal(
             raise HTTPException(status_code=409, detail="Deal already finalized or stage changed concurrently")
         await db.enquiries.update_one(
             {"enquiry_id": deal["enquiry_id"]},
-            {"$set": {"status": "deal_closed", "closed_at": now, "updated_at": now}},
+            {
+                "$set": {
+                    "status": "deal_closed",
+                    "has_active_meeting": False,
+                    "active_meeting_count": 0,
+                    "closed_at": now,
+                    "updated_at": now,
+                }
+            },
+            **kw,
+        )
+        await db.meetings.update_many(
+            {
+                "enquiry_id": deal["enquiry_id"],
+                "property_id": deal.get("property_id"),
+                "status": {"$in": ["scheduled", "confirmed", "rescheduled", "meeting_followup"]},
+            },
+            {"$set": {"status": "deal_closed", "updated_at": now}},
             **kw,
         )
         if deal.get("property_id") and deal["property_id"] != "OTHER":
@@ -346,6 +369,8 @@ async def void_deal_tenure(
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
         raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
+    if deal.get("deal_stage") in ("aborted", "voided"):
+        raise HTTPException(status_code=400, detail=f"This deal is already {deal.get('deal_stage')}.")
 
     now = datetime.now(timezone.utc)
     actor_id = str(current_user["_id"])
@@ -438,8 +463,12 @@ async def request_deal_abort(
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
         raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
+    if deal.get("deal_stage") in ("aborted", "voided"):
+        raise HTTPException(status_code=400, detail=f"This deal is already {deal.get('deal_stage')}.")
     if deal.get("deal_stage") in ("closed", "aborted", "voided"):
         raise HTTPException(status_code=400, detail=f"Cannot request abort on a deal in stage '{deal.get('deal_stage')}'.")
+    if deal.get("abort_request_status") == "pending":
+        raise HTTPException(status_code=409, detail="An abort request is already pending for this deal.")
 
     now = datetime.now(timezone.utc)
     actor_id = str(current_user["_id"])
@@ -484,6 +513,8 @@ async def decide_deal_abort(
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
         raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
+    if deal.get("deal_stage") in ("aborted", "voided"):
+        raise HTTPException(status_code=400, detail=f"This deal is already {deal.get('deal_stage')}.")
 
     now = datetime.now(timezone.utc)
     actor_id = str(current_user["_id"])
@@ -507,7 +538,16 @@ async def decide_deal_abort(
         if deal.get("enquiry_id"):
             await db.enquiries.update_one(
                 {"enquiry_id": deal["enquiry_id"]},
-                {"$set": {"customer_id": None, "updated_at": now}},
+                {
+                    "$set": {
+                        "status": "aborted",
+                        "abort_reason": payload.admin_notes or deal.get("abort_request_reason") or "Deal aborted",
+                        "customer_id": None,
+                        "has_active_meeting": False,
+                        "active_meeting_count": 0,
+                        "updated_at": now,
+                    }
+                },
             )
         if deal.get("customer_id"):
             await log_activity(
@@ -552,6 +592,8 @@ async def delete_deal(
         raise HTTPException(status_code=404, detail="Deal not found")
     if current_user.get("role") == "executive" and deal.get("responsible_executive_id") != str(current_user["_id"]):
         raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can update this deal.")
+    if deal.get("deal_stage") in ("aborted", "voided"):
+        raise HTTPException(status_code=400, detail=f"This deal is already {deal.get('deal_stage')}.")
 
     await db.deals.delete_one({"deal_id": deal["deal_id"]})
     actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"
@@ -723,16 +765,56 @@ async def get_deal_timeline(
     logs = await db.activity_events.find({"$or": or_clauses}).sort("created_at", 1).to_list(length=400)
     seen_keys = set()
     timeline_items = []
+    _PLAIN_EVENT_MAP = {
+        "property.created": "Property added",
+        "property.updated": "Property details updated",
+        "property.verified": "Property verified",
+        "property.verification_updated": "Verification checklist updated",
+        "property.verification_reverted": "Verification reverted by Admin",
+        "policy.updated": "15-Day Policy updated",
+        "enquiry.created": "Enquiry created",
+        "enquiry.updated": "Enquiry updated",
+        "enquiry.claimed": "Enquiry accepted",
+        "enquiry.status_changed": "Enquiry status updated",
+        "visit.created": "Visit scheduled",
+        "visit.claimed": "Visit accepted",
+        "visit.rescheduled": "Visit rescheduled",
+        "visit.completed": "Visit completed",
+        "visit.cancelled": "Visit cancelled",
+        "meeting.created": "Meeting scheduled",
+        "meeting.rescheduled": "Meeting rescheduled",
+        "meeting.completed": "Meeting completed",
+        "meeting.deal_closed": "Meeting marked successful",
+        "meeting.followup": "Meeting follow-up logged",
+        "meeting.failed": "Meeting marked unsuccessful",
+        "deal.closing_initiated": "Moved to Closing Deals",
+        "deal.closed": "Deal closed",
+        "deal.aborted": "Deal aborted",
+        "deal.voided": "Tenure voided",
+    }
     for l in logs:
         det = l.get("details") or {}
-        msg = det.get("message") or det.get("reason") or det.get("notes") or det.get("remarks") or l.get("event_type", "")
+        ev_type = str(l.get("event_type") or "")
+        raw_msg = det.get("message") or det.get("reason") or det.get("notes") or det.get("remarks") or ""
+        if raw_msg:
+            msg = (
+                str(raw_msg)
+                .replace("photos_collected=Yes", "Photos collected")
+                .replace("photos_collected=No", "Photos unchecked")
+                .replace("video_collected=Yes", "Property video collected")
+                .replace("video_collected=No", "Property video unchecked")
+                .replace("posted_listed=Yes", "Posted / Listed")
+                .replace("posted_listed=No", "Listing unchecked")
+            )
+        else:
+            msg = _PLAIN_EVENT_MAP.get(ev_type.lower(), ev_type.replace(".", " — ").replace("_", " ").title())
         ts = ensure_utc(l.get("created_at"))
-        dedup_key = (l.get("event_type"), ts.isoformat() if ts else "", msg)
+        dedup_key = (ev_type, ts.isoformat() if ts else "", msg)
         if dedup_key in seen_keys:
             continue
         seen_keys.add(dedup_key)
         timeline_items.append({
-            "event_type": l.get("event_type"),
+            "event_type": ev_type,
             "actor_name": l.get("actor_name") or "Staff",
             "actor_role": l.get("actor_role") or "",
             "message": msg,
