@@ -1225,7 +1225,10 @@ async def delete_enquiry(
 
     await db.enquiries.delete_one({"enquiry_id": eid})
     visits_del = await db.visits.delete_many({"enquiry_id": eid})
+    meetings_del = await db.meetings.delete_many({"enquiry_id": eid})
     followups_del = await db.followups.delete_many({"enquiry_id": eid})
+    await db.tasks.delete_many({"entity_type": "enquiry", "entity_id": eid})
+    await db.notifications.delete_many({"entity_type": "enquiry", "entity_id": eid})
 
     await log_activity(
         db=db,
@@ -1242,6 +1245,8 @@ async def delete_enquiry(
             "looking_for": doc.get("looking_for"),
             "deleted_visit_ids": deleted_visit_ids,
             "deleted_visits_count": visits_del.deleted_count,
+            "deleted_meetings_count": meetings_del.deleted_count,
+            "deleted_followups_count": followups_del.deleted_count,
             "deleted_followups_count": followups_del.deleted_count,
         },
     )
