@@ -64,6 +64,24 @@ app.include_router(api_v1_router, prefix=settings.API_V1_PREFIX)
 
 
 @app.exception_handler(Exception)
+async def global_exception_handler(request, exc: Exception):
+    logger.exception("Unhandled server error on %s %s: %s", request.method, request.url.path, exc)
+    origin = request.headers.get("origin")
+    headers = {}
+    if origin and (
+        origin in settings.allowed_origins_list
+        or settings.ENVIRONMENT == "development"
+    ):
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Credentials"] = "true"
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Something went wrong on our server. Please try again in a moment."},
+        headers=headers,
+    )
+
+
+@app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.exception(f"Unhandled server error on {request.method} {request.url.path}: {exc}")
     return JSONResponse(
