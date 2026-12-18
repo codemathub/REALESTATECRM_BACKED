@@ -43,6 +43,11 @@ def _match(doc, q):
             if not any(_match(doc, sub) for sub in v):
                 return False
         elif isinstance(v, dict):
+            if "$regex" in v:
+                import re as _re
+                flags = _re.IGNORECASE if "i" in str(v.get("$options", "")) else 0
+                if not _re.search(v["$regex"], str(doc.get(k, "")), flags):
+                    return False
             if "$in" in v and doc.get(k) not in v["$in"]:
                 return False
             if "$nin" in v and doc.get(k) in v["$nin"]:
@@ -585,6 +590,44 @@ def test_e2e_guardrails_and_isolation():
             assert r_tl.status_code == 200 and len(r_tl.json()["events"]) > 0
         finally:
             usr_mod.get_database = orig_usr_db
+
+        # 22. Standalone single-query enquiries (no customer_id required), same phone creates 2 independent enquiries, dossier surfaces other_active_enquiries
+        fake_db.counters.docs.append({"_id": "enquiry_id", "seq": 10})
+        app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin
+        r_sa1 = client.post("/api/v1/enquiries", json={
+            "customer_name": "Karan Mehta",
+            "customer_phone": "9811122233",
+            "customer_type": "tenant",
+            "transaction_type": "rent",
+            "looking_for": "2 BHK",
+            "budget_min": 20000,
+            "budget_max": 30000,
+            "preferred_locations": ["Techzone 4"],
+        })
+        assert r_sa1.status_code == 201 and r_sa1.json()["customer_id"] is None
+        sa_id_1 = r_sa1.json()["enquiry_id"]
+
+        r_chk = client.get("/api/v1/enquiries/check-phone?phone=9811122233")
+        assert r_chk.status_code == 200 and r_chk.json()["active_count"] >= 1
+
+        r_sa2 = client.post("/api/v1/enquiries", json={
+            "customer_name": "Karan Mehta",
+            "customer_phone": "9811122233",
+            "customer_type": "buyer",
+            "transaction_type": "sale",
+            "looking_for": "3 BHK",
+            "budget_min": 7500000,
+            "budget_max": 9500000,
+        })
+        assert r_sa2.status_code == 201
+        sa_id_2 = r_sa2.json()["enquiry_id"]
+        assert sa_id_1 != sa_id_2
+
+        r_dos = client.get(f"/api/v1/enquiries/{sa_id_1}/dossier")
+        assert r_dos.status_code == 200
+        dos_data = r_dos.json()
+        assert dos_data["enquiry"]["enquiry_id"] == sa_id_1
+        assert any(o["enquiry_id"] == sa_id_2 for o in dos_data["other_active_enquiries"])
     finally:
         app.dependency_overrides.clear()
         v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database, e_mod.get_database = orig_v, orig_m, orig_d, orig_p, orig_e

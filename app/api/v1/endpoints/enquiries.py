@@ -44,6 +44,8 @@ def enquiry_doc_to_response(doc: dict) -> EnquiryResponse:
         customer_name=doc.get("customer_name", "Unknown"),
         customer_phone=doc.get("customer_phone", ""),
         customer_phone_normalized=doc.get("customer_phone_normalized", ""),
+        alternate_phone=doc.get("alternate_phone"),
+        whatsapp_phone=doc.get("whatsapp_phone"),
         customer_type=doc.get("customer_type", "tenant"),
         transaction_type=doc.get("transaction_type", "rent"),
         looking_for=doc.get("looking_for", ""),
@@ -84,6 +86,49 @@ def enquiry_doc_to_response(doc: dict) -> EnquiryResponse:
         updated_at=ensure_utc(doc.get("updated_at")) or datetime.now(timezone.utc),
         archived_at=ensure_utc(doc.get("archived_at")),
     )
+
+
+@router.get("/check-phone")
+async def check_enquiry_phone(
+    phone: str = Query(..., min_length=4, description="Phone number to check for existing enquiries"),
+    current_user: dict = Depends(get_current_user),
+):
+    """Non-blocking repeat-client lookup across standalone enquiries."""
+    db = get_database()
+    normalized = normalize_phone(phone)
+    if not normalized or len(normalized) < 4:
+        return {"has_existing": False, "active_count": 0, "total_count": 0, "matches": []}
+
+    cursor = db.enquiries.find({
+        "$or": [
+            {"customer_phone_normalized": normalized},
+            {"alternate_phone_normalized": normalized},
+            {"whatsapp_phone_normalized": normalized},
+        ]
+    }).sort("created_at", -1).limit(20)
+    docs = await cursor.to_list(length=20)
+    closed_st = {"deal_closed", "aborted", "not_interested", "fulfilled", "closing"}
+    matches = []
+    active_count = 0
+    for d in docs:
+        st = str(d.get("status") or "new").lower()
+        is_active = st not in closed_st
+        if is_active:
+            active_count += 1
+        matches.append({
+            "enquiry_id": d["enquiry_id"],
+            "customer_name": d.get("customer_name", "Unknown"),
+            "looking_for": d.get("looking_for", ""),
+            "transaction_type": d.get("transaction_type", "rent"),
+            "status": st,
+            "is_active": is_active,
+        })
+    return {
+        "has_existing": len(matches) > 0,
+        "active_count": active_count,
+        "total_count": len(matches),
+        "matches": matches,
+    }
 
 
 @router.get("", response_model=EnquiryListResponse)
@@ -235,37 +280,57 @@ async def create_enquiry(
     current_user: dict = Depends(require_roles(["super_admin", "admin"])),
 ):
     """
-    PRD REQ-ENQ-02: Create enquiry linked to a customer profile.
-    One customer can own multiple enquiries.
+    Create a standalone Enquiry (single query per client requirement).
+    Optionally resolves legacy customer_id if provided, or uses direct contact fields.
     """
     db = get_database()
+    customer = None
+    if enq_in.customer_id and str(enq_in.customer_id).strip():
+        clean_cid = str(enq_in.customer_id).strip()
+        cust_query_list = [
+            {"customer_id": clean_cid},
+            {"customer_id": clean_cid.upper()},
+            {"customer_id": {"$regex": f"^{re.escape(clean_cid)}$", "$options": "i"}},
+        ]
+        if ObjectId.is_valid(clean_cid):
+            cust_query_list.append({"_id": ObjectId(clean_cid)})
+        customer = await db.customers.find_one({"$or": cust_query_list})
+        if not customer:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Customer with ID '{enq_in.customer_id}' does not exist.",
+            )
 
-    # Look up customer
-    clean_cid = str(enq_in.customer_id).strip()
-    cust_query_list = [
-        {"customer_id": clean_cid},
-        {"customer_id": clean_cid.upper()},
-        {"customer_id": {"$regex": f"^{re.escape(clean_cid)}$", "$options": "i"}},
-    ]
-    if ObjectId.is_valid(clean_cid):
-        cust_query_list.append({"_id": ObjectId(clean_cid)})
-    customer = await db.customers.find_one({"$or": cust_query_list})
-    if not customer:
+    resolved_name = (enq_in.customer_name or (customer or {}).get("name") or "").strip()
+    resolved_phone = (enq_in.customer_phone or (customer or {}).get("primary_phone") or "").strip()
+    if not resolved_name or not resolved_phone:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Customer with ID '{enq_in.customer_id}' does not exist.",
+            detail="Client name and phone number are required.",
         )
+
+    resolved_alt = (enq_in.alternate_phone or (customer or {}).get("alternate_phone") or "").strip() or None
+    resolved_wa = (enq_in.whatsapp_phone or (customer or {}).get("whatsapp_phone") or "").strip() or None
+    resolved_type = enq_in.customer_type or (customer or {}).get("customer_type") or "tenant"
+    resolved_lead_source = enq_in.lead_source or (customer or {}).get("lead_source")
+    resolved_lead_source_other = enq_in.lead_source_other or (customer or {}).get("lead_source_other")
 
     enquiry_id = await generate_enquiry_id(db)
     now = datetime.now(timezone.utc)
 
     doc = enq_in.model_dump()
     doc["enquiry_id"] = enquiry_id
-    doc["customer_id"] = customer.get("customer_id") or str(customer["_id"])
-    doc["customer_name"] = customer["name"]
-    doc["customer_phone"] = customer["primary_phone"]
-    doc["customer_phone_normalized"] = customer.get("primary_phone_normalized", normalize_phone(customer["primary_phone"]))
-    doc["customer_type"] = customer.get("customer_type", "tenant")
+    doc["customer_id"] = (customer.get("customer_id") or str(customer["_id"])) if customer else None
+    doc["customer_name"] = resolved_name
+    doc["customer_phone"] = resolved_phone
+    doc["customer_phone_normalized"] = normalize_phone(resolved_phone)
+    doc["alternate_phone"] = resolved_alt
+    doc["alternate_phone_normalized"] = normalize_phone(resolved_alt) if resolved_alt else None
+    doc["whatsapp_phone"] = resolved_wa
+    doc["whatsapp_phone_normalized"] = normalize_phone(resolved_wa) if resolved_wa else None
+    doc["customer_type"] = resolved_type
+    doc["lead_source"] = resolved_lead_source
+    doc["lead_source_other"] = resolved_lead_source_other
     doc["created_by"] = str(current_user["_id"])
     doc["created_by_name"] = current_user.get("full_name", "")
     doc["created_at"] = now
@@ -304,7 +369,7 @@ async def create_enquiry(
                     "created_at": now,
                     "updated_at": now,
                 })
-    if enq_in.lead_source_other:
+    if enq_in.lead_source_other and doc.get("customer_id"):
         await db.customers.update_one(
             {"customer_id": doc["customer_id"]},
             {"$set": {"lead_source_other": enq_in.lead_source_other, "updated_at": now}},
@@ -314,7 +379,7 @@ async def create_enquiry(
         await broadcast_notification(
             db=db,
             target_roles=["executive"],
-            title=f"New Open Pool Lead: {customer['name']}",
+            title=f"New Open Pool Lead: {resolved_name}",
             body=f"Looking for {enq_in.looking_for} ({enq_in.transaction_type.upper()}). Tap to claim this lead!",
             notification_type="lead_unclaimed",
             entity_type="enquiry",
@@ -324,7 +389,7 @@ async def create_enquiry(
         await create_in_app_notification(
             db=db,
             user_id=str(doc["responsible_employee_id"]),
-            title=f"New Lead Assigned: {customer['name']}",
+            title=f"New Lead Assigned: {resolved_name}",
             body=f"Assigned by {current_user.get('full_name', 'Admin')}: {enq_in.looking_for} ({enq_in.transaction_type.upper()})",
             notification_type="lead_assigned",
             entity_type="enquiry",
@@ -336,7 +401,7 @@ async def create_enquiry(
     await broadcast_notification(
         db=db,
         target_roles=["super_admin", "admin"],
-        title=f"New Enquiry: {customer.get('name')} • {enq_in.looking_for}",
+        title=f"New Enquiry: {resolved_name} • {enq_in.looking_for}",
         body=f"Budget: ₹{enq_in.budget_min:,.0f} - ₹{enq_in.budget_max:,.0f} | Loc: {', '.join(enq_in.preferred_locations[:2]) if enq_in.preferred_locations else 'Any'}",
         notification_type="lead_assigned",
         entity_type="enquiry",
@@ -352,7 +417,8 @@ async def create_enquiry(
         actor_name=current_user.get("full_name", ""),
         actor_role=current_user.get("role", ""),
         details={
-            "customer_id": customer["customer_id"],
+            "customer_id": doc.get("customer_id"),
+            "customer_name": resolved_name,
             "looking_for": enq_in.looking_for,
             "budget": f"{enq_in.budget_min}-{enq_in.budget_max}",
             "status": enq_in.status,
@@ -558,6 +624,12 @@ async def update_enquiry(
         return enquiry_doc_to_response(doc)
 
     now = datetime.now(timezone.utc)
+    if "customer_phone" in update_fields and update_fields["customer_phone"]:
+        update_fields["customer_phone_normalized"] = normalize_phone(update_fields["customer_phone"])
+    if "alternate_phone" in update_fields:
+        update_fields["alternate_phone_normalized"] = normalize_phone(update_fields["alternate_phone"]) if update_fields["alternate_phone"] else None
+    if "whatsapp_phone" in update_fields:
+        update_fields["whatsapp_phone_normalized"] = normalize_phone(update_fields["whatsapp_phone"]) if update_fields["whatsapp_phone"] else None
     update_fields["updated_at"] = now
     update_fields["updated_by"] = str(current_user["_id"])
 
@@ -744,7 +816,7 @@ async def close_enquiry_deal(
     deal_doc = {
         "deal_id": deal_id,
         "enquiry_id": enquiry["enquiry_id"],
-        "customer_id": enquiry["customer_id"],
+        "customer_id": enquiry.get("customer_id"),
         "customer_name": enquiry.get("customer_name", "Customer"),
         "customer_phone": enquiry.get("customer_phone", ""),
         "property_id": prop["property_id"] if prop else "OTHER",
@@ -856,7 +928,7 @@ async def close_enquiry_deal(
             "property_status": target_property_status,
             "conversion_type": payload.conversion_type,
             "deal_amount": deal_amount,
-            "customer_id": enquiry["customer_id"],
+            "customer_id": enquiry.get("customer_id"),
         },
     )
     await log_activity(
@@ -1315,6 +1387,85 @@ async def update_enquiry_mobile_visibility(
         details={"allow_customer_mobile": allow_val, "message": f"Customer mobile visibility set to {allow_val} by {actor_name}"},
     )
     return enquiry_doc_to_response(updated)
+
+
+@router.get("/{enquiry_id}/dossier")
+async def get_enquiry_dossier(
+    enquiry_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Unified standalone Enquiry Dossier: enquiry details, visits, meetings, follow-ups, matched properties, timeline, and other active enquiries for the same phone."""
+    db = get_database()
+    role = (current_user.get("role") or "executive").lower()
+    if role == "field_executive":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Field Executives cannot access enquiry dossiers.")
+
+    doc = await get_enquiry_doc(db, enquiry_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
+    if role == "executive" and not _can_executive_access_enquiry(doc, str(current_user["_id"])):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This enquiry is assigned to another executive.")
+
+    eid = doc["enquiry_id"]
+    enq_resp = enquiry_doc_to_response(doc)
+
+    # Other active enquiries with the same normalized phone (separate records, surfaced as context)
+    other_active_enquiries = []
+    phone_norm = doc.get("customer_phone_normalized") or normalize_phone(doc.get("customer_phone") or "")
+    if phone_norm:
+        closed_st = ["deal_closed", "aborted", "not_interested", "fulfilled", "closing"]
+        other_cursor = db.enquiries.find({
+            "enquiry_id": {"$ne": eid},
+            "status": {"$nin": closed_st},
+            "$or": [
+                {"customer_phone_normalized": phone_norm},
+                {"alternate_phone_normalized": phone_norm},
+                {"whatsapp_phone_normalized": phone_norm},
+            ],
+        }).sort("created_at", -1).limit(20)
+        for o in await other_cursor.to_list(length=20):
+            can_open = role in ("super_admin", "admin") or _can_executive_access_enquiry(o, str(current_user["_id"]))
+            other_active_enquiries.append({
+                "enquiry_id": o["enquiry_id"],
+                "customer_name": o.get("customer_name", "Unknown"),
+                "looking_for": o.get("looking_for", ""),
+                "transaction_type": o.get("transaction_type", "rent"),
+                "budget_min": float(o.get("budget_min", 0.0)),
+                "budget_max": float(o.get("budget_max", 0.0)),
+                "status": o.get("status", "new"),
+                "claimed_by_name": o.get("claimed_by_name") or o.get("responsible_employee_name"),
+                "can_open": can_open,
+            })
+
+    visits_docs = await db.visits.find({"enquiry_id": eid}).sort("scheduled_at", -1).limit(50).to_list(length=50)
+    meetings_docs = await db.meetings.find({"enquiry_id": eid}).sort("scheduled_at", -1).limit(50).to_list(length=50)
+    followups_docs = await db.followups.find({"enquiry_id": eid}).sort("scheduled_at", -1).limit(50).to_list(length=50)
+
+    def _clean(item: dict) -> dict:
+        out = {**item, "id": str(item["_id"])}
+        out.pop("_id", None)
+        for k, v in list(out.items()):
+            if isinstance(v, datetime):
+                out[k] = ensure_utc(v).isoformat()
+        return out
+
+    # Matched available properties
+    prop_query: dict = {"status": "available", "transaction_type": doc.get("transaction_type", "rent")}
+    if doc.get("budget_max") and float(doc.get("budget_max", 0)) > 0:
+        prop_query["expected_amount"] = {"$lte": float(doc["budget_max"]) * 1.25}
+    matched_docs = await db.properties.find(prop_query).sort("created_at", -1).limit(20).to_list(length=20)
+
+    timeline_res = await get_enquiry_timeline(eid, current_user)
+
+    return {
+        "enquiry": enq_resp,
+        "other_active_enquiries": other_active_enquiries,
+        "visits": [_clean(v) for v in visits_docs],
+        "meetings": [_clean(m) for m in meetings_docs],
+        "followups": [_clean(f) for f in followups_docs],
+        "matched_properties": [_clean(p) for p in matched_docs],
+        "timeline": timeline_res.get("events", []),
+    }
 
 
 @router.delete("/{enquiry_id}", status_code=status.HTTP_200_OK)

@@ -173,7 +173,7 @@ async def list_closed_deals(
             id=str(d["_id"]),
             deal_id=d["deal_id"],
             enquiry_id=d["enquiry_id"],
-            customer_id=d["customer_id"],
+            customer_id=d.get("customer_id"),
             customer_name=d["customer_name"],
             customer_phone=d.get("customer_phone"),
             property_id=d["property_id"],

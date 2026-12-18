@@ -82,7 +82,7 @@ async def visit_doc_to_response(db, doc: dict, strip_financials: bool = False) -
     return VisitResponse(
         id=str(doc["_id"]),
         visit_id=doc["visit_id"],
-        customer_id=doc["customer_id"],
+        customer_id=doc.get("customer_id"),
         customer_name=doc.get("customer_name", "Unknown"),
         customer_phone=visible_customer_phone,
         enquiry_id=doc["enquiry_id"],
@@ -163,12 +163,9 @@ async def create_visit(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"This property is not available for visits because its status is currently {str(prop.get('status') or 'unavailable').replace('_', ' ')}.",
             )
-        # Guard 1: Allow only ONE visit per enquiry/customer + property (can reschedule existing, cannot schedule a second)
+        # Guard 1: Allow only ONE visit per enquiry + property (can reschedule existing, cannot schedule a second)
         dup_visit = await db.visits.find_one({
-            "$or": [
-                {"customer_id": enquiry["customer_id"]},
-                {"enquiry_id": enquiry["enquiry_id"]},
-            ],
+            "enquiry_id": enquiry["enquiry_id"],
             "property_id": prop["property_id"],
         })
         if dup_visit:
@@ -229,7 +226,7 @@ async def create_visit(
     is_admin_actor = user_role in ("super_admin", "admin")
     visit_doc = {
         "visit_id": visit_id,
-        "customer_id": enquiry["customer_id"],
+        "customer_id": enquiry.get("customer_id"),
         "customer_name": enquiry.get("customer_name", "Customer"),
         "customer_phone": enquiry.get("customer_phone", ""),
         "enquiry_id": enquiry["enquiry_id"],
@@ -1119,7 +1116,7 @@ async def close_deal_from_visit(
     deal_doc = {
         "deal_id": deal_id,
         "enquiry_id": enquiry["enquiry_id"],
-        "customer_id": enquiry["customer_id"],
+        "customer_id": enquiry.get("customer_id"),
         "customer_name": enquiry.get("customer_name", "Customer"),
         "customer_phone": enquiry.get("customer_phone", ""),
         "property_id": prop["property_id"],
@@ -1197,7 +1194,7 @@ async def close_deal_from_visit(
         id=str(deal_doc["_id"]),
         deal_id=deal_doc["deal_id"],
         enquiry_id=deal_doc["enquiry_id"],
-        customer_id=deal_doc["customer_id"],
+        customer_id=deal_doc.get("customer_id"),
         customer_name=deal_doc["customer_name"],
         customer_phone=deal_doc.get("customer_phone"),
         property_id=deal_doc["property_id"],

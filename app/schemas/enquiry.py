@@ -21,7 +21,12 @@ EnquiryStatus = Literal[
 
 
 class EnquiryBase(BaseModel):
-    customer_id: str = Field(..., description="Customer ID or Reference (e.g. CUS00001)")
+    customer_id: Optional[str] = Field(None, description="Optional legacy Customer ID (e.g. CUS00001)")
+    customer_name: Optional[str] = Field(None, description="Client full name (required for standalone enquiry)")
+    customer_phone: Optional[str] = Field(None, description="Client primary phone (required for standalone enquiry)")
+    alternate_phone: Optional[str] = None
+    whatsapp_phone: Optional[str] = None
+    customer_type: Literal["tenant", "buyer"] = "tenant"
     transaction_type: Literal["rent", "sale"] = "rent"
     looking_for: str = Field(..., min_length=1, description="e.g. 2 BHK, 3 BHK")
     configurations: List[str] = Field(default_factory=list)
@@ -49,6 +54,11 @@ class EnquiryCreate(EnquiryBase):
 
 
 class EnquiryUpdate(BaseModel):
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
+    alternate_phone: Optional[str] = None
+    whatsapp_phone: Optional[str] = None
+    customer_type: Optional[Literal["tenant", "buyer"]] = None
     transaction_type: Optional[Literal["rent", "sale"]] = None
     looking_for: Optional[str] = None
     configurations: Optional[List[str]] = None

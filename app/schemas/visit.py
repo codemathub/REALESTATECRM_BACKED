@@ -58,7 +58,7 @@ class VisitMobileVisibilityUpdate(BaseModel):
 class VisitResponse(BaseModel):
     id: str
     visit_id: str
-    customer_id: str
+    customer_id: Optional[str] = None
     customer_name: str
     customer_phone: str
     enquiry_id: str

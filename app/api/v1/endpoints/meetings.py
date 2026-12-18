@@ -146,19 +146,13 @@ async def schedule_meeting(
             detail="Cannot schedule a meeting while a visit is still active for this customer. Please complete or cancel the visit first.",
         )
 
-    # Duplicate Meeting Guard: cannot schedule >1 active meeting for the same property and same customer/enquiry
+    # Duplicate Meeting Guard: cannot schedule >1 active meeting for the same property and enquiry
     active_statuses = ["scheduled", "rescheduled"]
     dup_filter: Dict[str, Any] = {
         "property_id": prop_id,
+        "enquiry_id": enq_id,
         "status": {"$in": active_statuses},
     }
-    if enquiry.get("customer_id"):
-        dup_filter["$or"] = [
-            {"customer_id": enquiry["customer_id"]},
-            {"enquiry_id": enq_id},
-        ]
-    else:
-        dup_filter["enquiry_id"] = enq_id
 
     existing = await db.meetings.find_one(dup_filter)
     if existing:

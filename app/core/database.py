@@ -77,10 +77,30 @@ async def init_db_indexes(db: AsyncIOMotorDatabase):
     # Enquiries indexes
     await db.enquiries.create_index("enquiry_id", unique=True)
     await db.enquiries.create_index("customer_id")
+    await db.enquiries.create_index("customer_phone_normalized")
     await db.enquiries.create_index([("status", 1), ("created_at", -1)])
     await db.enquiries.create_index("transaction_type")
     await db.enquiries.create_index([("budget_min", 1), ("budget_max", 1)])
     await db.enquiries.create_index("responsible_employee_id")
+
+    # Safe one-time backfill: copy customer contact/lead_source fields onto linked enquiries if missing
+    async for enq in db.enquiries.find({"customer_id": {"$ne": None}}).limit(5000):
+        cust = await db.customers.find_one({"customer_id": enq["customer_id"]})
+        if not cust:
+            continue
+        patch: dict = {}
+        if not enq.get("alternate_phone") and cust.get("alternate_phone"):
+            patch["alternate_phone"] = cust.get("alternate_phone")
+            patch["alternate_phone_normalized"] = cust.get("alternate_phone_normalized")
+        if not enq.get("whatsapp_phone") and cust.get("whatsapp_phone"):
+            patch["whatsapp_phone"] = cust.get("whatsapp_phone")
+            patch["whatsapp_phone_normalized"] = cust.get("whatsapp_phone_normalized")
+        if not enq.get("lead_source") and cust.get("lead_source"):
+            patch["lead_source"] = cust.get("lead_source")
+        if not enq.get("lead_source_other") and cust.get("lead_source_other"):
+            patch["lead_source_other"] = cust.get("lead_source_other")
+        if patch:
+            await db.enquiries.update_one({"_id": enq["_id"]}, {"$set": patch})
 
     # Seed Initial Authorized Super Admin if configured in environment
     if settings.INITIAL_SUPER_ADMIN_USERNAME and settings.INITIAL_SUPER_ADMIN_PASSWORD:

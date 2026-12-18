@@ -183,7 +183,7 @@ async def create_followup(
     doc = {
         "followup_id": followup_id,
         "entity_type": "enquiry",
-        "customer_id": enquiry["customer_id"],
+        "customer_id": enquiry.get("customer_id"),
         "customer_name": enquiry.get("customer_name", "Customer"),
         "customer_phone": enquiry.get("customer_phone", ""),
         "enquiry_id": enquiry["enquiry_id"],
