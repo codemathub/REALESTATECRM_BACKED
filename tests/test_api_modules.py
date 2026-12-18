@@ -507,6 +507,44 @@ def test_e2e_guardrails_and_isolation():
             assert new_u_doc["must_change_password"] is True
         finally:
             auth_mod.get_database, users_mod.get_database, deps_mod.get_database = orig_auth_db, orig_users_db, orig_deps_db
+
+        # 20. Follow-up complete accepts both remarks and notes without AttributeError
+        import backend.app.api.v1.endpoints.followups as fu_mod
+        orig_fu_db = fu_mod.get_database
+        fu_mod.get_database = lambda: fake_db
+        try:
+            app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin
+            past_dt = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+            r_fc1 = client.post("/api/v1/followups", json={
+                "entity_type": "enquiry",
+                "enquiry_id": "ENQ00001",
+                "scheduled_at": past_dt,
+                "notes": "Initial overdue follow-up",
+            })
+            assert r_fc1.status_code == 201
+            fu_id_1 = r_fc1.json()["followup_id"]
+            r_comp1 = client.post(f"/api/v1/followups/{fu_id_1}/complete", json={
+                "outcome": "Client Interested",
+                "remarks": "Completed via remarks",
+            })
+            assert r_comp1.status_code == 200 and r_comp1.json()["remarks"] == "Completed via remarks"
+
+            past_dt2 = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+            r_fc2 = client.post("/api/v1/followups", json={
+                "entity_type": "enquiry",
+                "enquiry_id": "ENQ00001",
+                "scheduled_at": past_dt2,
+                "notes": "Second overdue follow-up",
+            })
+            assert r_fc2.status_code == 201
+            fu_id_2 = r_fc2.json()["followup_id"]
+            r_comp2 = client.post(f"/api/v1/followups/{fu_id_2}/complete", json={
+                "outcome": "Callback Requested",
+                "notes": "Completed via notes alias",
+            })
+            assert r_comp2.status_code == 200 and r_comp2.json()["remarks"] == "Completed via notes alias"
+        finally:
+            fu_mod.get_database = orig_fu_db
     finally:
         app.dependency_overrides.clear()
         v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database, e_mod.get_database = orig_v, orig_m, orig_d, orig_p, orig_e

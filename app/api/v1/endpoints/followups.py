@@ -449,13 +449,15 @@ async def complete_followup(
             detail="You can mark this follow-up as completed only after its scheduled date and time.",
         )
 
+    effective_remarks = (payload.remarks or payload.notes or "").strip() or None
+
     updated_doc = await db.followups.find_one_and_update(
         {"_id": doc["_id"], "status": {"$ne": "completed"}},
         {
             "$set": {
                 "status": "completed",
                 "outcome": payload.outcome,
-                "remarks": payload.remarks,
+                "remarks": effective_remarks,
                 "completed_at": now,
                 "updated_at": now,
             }

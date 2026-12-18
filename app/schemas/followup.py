@@ -15,6 +15,7 @@ class FollowUpCreate(BaseModel):
 class FollowUpComplete(BaseModel):
     outcome: str = Field(..., min_length=2, max_length=200, description="Outcome of follow-up (e.g. Client requested callback / budget adjustment)")
     remarks: Optional[str] = Field(None, max_length=1000, description="Detailed call remarks")
+    notes: Optional[str] = Field(None, max_length=1000, description="Alias for remarks")
     next_followup_at: Optional[datetime] = Field(None, description="Optional next scheduled follow-up datetime")
     next_followup_notes: Optional[str] = Field(None, max_length=1000, description="Notes for the next follow-up if scheduling")
 
