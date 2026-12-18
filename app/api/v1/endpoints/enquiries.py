@@ -1150,9 +1150,12 @@ async def get_enquiry_timeline(
     meetings_cursor = db.meetings.find({"enquiry_id": doc["enquiry_id"]}).sort("created_at", -1).limit(20)
     for m in await meetings_cursor.to_list(length=20):
         m_ts = ensure_utc(m.get("created_at") or m.get("scheduled_at"))
-        m_desc = f"Status: {m.get('status', 'scheduled').replace('_', ' ').title()}"
+        m_status = str(m.get("status", "scheduled")).replace("_", " ").title()
+        m_desc = f"Status: {m_status}"
         if m.get("property_id"):
             m_desc += f" | Property #{m['property_id']}"
+        if m.get("outcome"):
+            m_desc += f" | Outcome: {str(m.get('outcome')).replace('_', ' ').title()}"
         if m.get("failure_reason"):
             m_desc += f" | Failure Reason: {m['failure_reason']}"
         if m.get("notes"):
@@ -1161,12 +1164,64 @@ async def get_enquiry_timeline(
             "id": str(m["_id"]),
             "type": "meeting",
             "event_type": f"meeting.{m.get('status', 'scheduled')}",
-            "actor_name": m.get("scheduled_by_name") or current_user.get("full_name") or fallback_user_name,
+            "actor_name": m.get("scheduled_by_name") or m.get("responsible_user_name") or current_user.get("full_name") or fallback_user_name,
             "actor_role": "executive",
-            "title": f"Meeting #{m.get('meeting_id')} • {m.get('status', 'scheduled').replace('_', ' ').title()}",
+            "title": f"Meeting #{m.get('meeting_id') or m.get('id') or ''} - {m_status}".replace('##', '#').strip(),
             "description": m_desc,
             "timestamp": m_ts.isoformat() if m_ts else None,
         })
+
+    # 5. Deals linked to this enquiry (closing/closed/voided/aborted logs)
+    deals_cursor = db.deals.find({"enquiry_id": doc["enquiry_id"]}).sort("created_at", -1).limit(20)
+    deal_ids = []
+    for d in await deals_cursor.to_list(length=20):
+        deal_id = d.get("deal_id") or str(d.get("_id"))
+        deal_ids.append(deal_id)
+        d_ts = ensure_utc(d.get("updated_at") or d.get("closed_at") or d.get("created_at") or d.get("deal_date"))
+        stage = str(d.get("deal_stage") or d.get("status") or "closed").replace("_", " ").title()
+        d_desc = f"Stage: {stage}"
+        if d.get("property_id"):
+            d_desc += f" | Property #{d.get('property_id')}"
+        if d.get("final_price") is not None:
+            d_desc += f" | Final: {d.get('final_price')}"
+        elif d.get("deal_amount") is not None:
+            d_desc += f" | Amount: {d.get('deal_amount')}"
+        if d.get("final_remarks"):
+            d_desc += f" | Remarks: {d.get('final_remarks')}"
+        if d.get("void_reason"):
+            d_desc += f" | Reason: {d.get('void_reason')}"
+        events.append({
+            "id": str(d["_id"]),
+            "type": "deal",
+            "event_type": f"deal.{str(d.get('deal_stage') or d.get('status') or 'closed').lower()}",
+            "actor_name": d.get("responsible_executive_name") or current_user.get("full_name") or fallback_user_name,
+            "actor_role": "executive",
+            "title": f"Deal {deal_id} - {stage}",
+            "description": d_desc,
+            "timestamp": d_ts.isoformat() if d_ts else None,
+        })
+
+    # 6. Deal activity events (checklist/finalize/void/request logs) linked to these deals
+    if deal_ids:
+        deal_act_cursor = db.activity_events.find({
+            "entity_type": "deal",
+            "entity_id": {"": deal_ids},
+        }).sort("created_at", -1).limit(50)
+        for act in await deal_act_cursor.to_list(length=50):
+            details = act.get("details", {})
+            desc = details.get("message") or details.get("reason") or details.get("remarks") or ""
+            ts = ensure_utc(act.get("created_at"))
+            act_actor = act.get("actor_name") or current_user.get("full_name") or fallback_user_name
+            events.append({
+                "id": str(act["_id"]),
+                "type": "deal",
+                "event_type": act.get("event_type", "deal.activity"),
+                "actor_name": act_actor,
+                "actor_role": act.get("actor_role") or "staff",
+                "title": str(act.get("event_type", "deal.activity")).replace(".", " ").replace("_", " ").title(),
+                "description": desc or "Deal activity recorded",
+                "timestamp": ts.isoformat() if ts else None,
+            })
 
     # Sort all events chronologically descending (newest first)
     events.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
