@@ -128,12 +128,25 @@ async def schedule_meeting(
     enq_id = enquiry["enquiry_id"]
     prop_id = "OTHER" if is_outside_prop else prop["property_id"]
 
-    # Guard: Block meeting scheduling if a Deal is already in Closing or Closed (or property is rented/sold)
-    if (not is_outside_prop and prop.get("status") in ("rented", "sold")) or enquiry.get("status") in ("deal_closed", "closing_initiated", "fulfilled"):
+    # Guard: Block meeting scheduling if a Deal is already in Closing or Closed (or property is rented/sold) or a successful meeting exists
+    if (not is_outside_prop and prop.get("status") in ("rented", "sold")) or enquiry.get("status") in ("deal_closed", "closing", "closing_initiated", "fulfilled", "aborted"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="A deal is already in Closing or Closed for this customer and property. Scheduling a new meeting is disabled unless the deal is aborted.",
+            detail="A deal is already in Closing or Closed for this enquiry/property. Scheduling is locked unless the deal is aborted.",
         )
+    enq_deal_or_win = await db.deals.find_one({"enquiry_id": enq_id, "deal_stage": {"$in": ["closing", "closed"]}}) or await db.meetings.find_one({"enquiry_id": enq_id, "status": "deal_closed"})
+    if enq_deal_or_win:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This enquiry already has a successful meeting or closing deal. Scheduling is locked unless aborted.",
+        )
+    if not is_outside_prop:
+        prop_deal_or_win = await db.deals.find_one({"property_id": prop_id, "deal_stage": {"$in": ["closing", "closed"]}}) or await db.meetings.find_one({"property_id": prop_id, "status": "deal_closed"})
+        if prop_deal_or_win:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This property already has a successful meeting or closing deal. Scheduling is locked unless aborted.",
+            )
 
     # Guard 4: Cannot schedule a meeting if an active/incomplete Visit exists for this lead
     incomplete_visit = await db.visits.find_one({
@@ -459,6 +472,8 @@ async def complete_meeting(
         "active_meeting_count": active_m_cnt,
         "updated_at": now,
     }
+    if payload.outcome == "deal_closed":
+        enq_updates["status"] = "closing_initiated"
     if payload.outcome == "meeting_fail":
         old_cust_id = meeting.get("customer_id")
         enq_updates["customer_id"] = None

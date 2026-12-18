@@ -206,7 +206,7 @@ class _FakeDB:
                 "property_id": "PROP0001",
                 "property_society": "Pali Hill Crest",
                 "transaction_type": "rent",
-                "deal_stage": "closing",
+                "deal_stage": "draft",
                 "deal_amount": 100000,
                 "responsible_executive_id": "u_exec_a",
                 "responsible_executive_name": "Exec A",
@@ -350,6 +350,7 @@ def test_e2e_guardrails_and_isolation():
         assert any(n.get("user_id") == "u_exec_a" and "Closing Deal" in n.get("title", "") for n in fake_db.notifications.docs)
 
         # 11. Guard 5: Bad phone on deal rejected (422), Deal finalize blocked when docs missing (400), succeeds when all 6 uploaded + notifies Field Exec
+        fake_db.deals.docs[0]["deal_stage"] = "closing"
         app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]
         assert client.patch("/api/v1/deals/DEAL0001/checklist", json={"first_party_phone": "abc123"}).status_code == 422
         assert client.post("/api/v1/deals/DEAL0001/abort-request", json={"reason": "Client backing out"}).status_code == 200
@@ -418,6 +419,10 @@ def test_e2e_guardrails_and_isolation():
         # 16. Meeting Delete clears Enquiry meeting_scheduled + customer_id removed on not_interested
         fake_db.enquiries.docs[0]["status"] = "meeting_scheduled"
         fake_db.enquiries.docs[0]["customer_id"] = "CUS00001"
+        fake_db.deals.docs[0]["deal_stage"] = "aborted"
+        for _m in fake_db.meetings.docs:
+            if _m.get("status") == "deal_closed":
+                _m["status"] = "cancelled"
         r_m2 = client.post("/api/v1/meetings", json={
             "enquiry_id": "ENQ00001",
             "property_id": "PROP0001",
@@ -630,9 +635,25 @@ def test_e2e_guardrails_and_isolation():
         assert any(o["enquiry_id"] == sa_id_2 for o in dos_data["other_active_enquiries"])
 
         # 23. Full standalone lifecycle: Visit -> Complete -> Meeting -> Close Deal -> Finalize (with customer_id=None)
+        fake_db.properties.docs.append({
+            "_id": "p3",
+            "property_id": "PROP0003",
+            "society_id": "SOC001",
+            "society_name": "Pali Hill Crest",
+            "unit_number": "C-303",
+            "location": "Bandra",
+            "transaction_type": "rent",
+            "property_type": "2 BHK",
+            "expected_amount": 55000,
+            "owner_name": "Amit Sharma",
+            "owner_phone": "9820011999",
+            "status": "available",
+            "created_at": datetime.now(timezone.utc),
+            "updated_at": datetime.now(timezone.utc),
+        })
         r_sv = client.post("/api/v1/visits", json={
             "enquiry_id": sa_id_1,
-            "property_id": "PROP0001",
+            "property_id": "PROP0003",
             "scheduled_at": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
             "visit_mode": "self",
         })
@@ -647,7 +668,7 @@ def test_e2e_guardrails_and_isolation():
 
         r_sm = client.post("/api/v1/meetings", json={
             "enquiry_id": sa_id_1,
-            "property_id": "PROP0001",
+            "property_id": "PROP0003",
             "scheduled_at": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
             "notes": "Token discussion",
         })
@@ -660,9 +681,24 @@ def test_e2e_guardrails_and_isolation():
             "token_amount": 25000,
         })
         assert r_smc.status_code == 200
+        # Once a meeting is marked successful (deal_closed), scheduling another visit or meeting on the same enquiry/property is locked (409)
+        r_lock_v = client.post("/api/v1/visits", json={
+            "enquiry_id": sa_id_1,
+            "property_id": "PROP0003",
+            "scheduled_at": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+            "visit_mode": "self",
+        })
+        assert r_lock_v.status_code == 409
+        r_lock_m = client.post("/api/v1/meetings", json={
+            "enquiry_id": sa_id_1,
+            "property_id": "PROP0003",
+            "scheduled_at": (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat(),
+            "notes": "Should be blocked",
+        })
+        assert r_lock_m.status_code == 409
 
         r_sd = client.post(f"/api/v1/enquiries/{sa_id_1}/close-deal", json={
-            "property_id": "PROP0001",
+            "property_id": "PROP0003",
             "deal_amount": 25000,
             "final_price": 25000,
             "token_amount": 25000,

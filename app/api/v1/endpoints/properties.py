@@ -461,20 +461,6 @@ async def get_property(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Property '{property_id}' not found.",
         )
-    if current_user.get("role") in ("admin", "super_admin"):
-        try:
-            await log_activity(
-                db=db,
-                event_type="property.viewed",
-                entity_type="property",
-                entity_id=doc["property_id"],
-                actor_id=str(current_user["_id"]),
-                actor_name=current_user.get("full_name") or current_user.get("email") or "Admin",
-                actor_role=current_user.get("role", "admin"),
-                details={"message": f"Viewed property {doc['property_id']}"},
-            )
-        except Exception:
-            pass
     return property_doc_to_response(doc)
 
 
@@ -752,7 +738,11 @@ async def get_property_timeline(
     # Collect all activity events for this property + linked visits, follow-ups, notes & meetings
     events = []
     has_created_event = False
-    act_cursor = db.activity_events.find({"entity_type": "property", "entity_id": pid}).sort("created_at", -1).limit(100)
+    act_cursor = db.activity_events.find({
+        "entity_type": "property",
+        "entity_id": pid,
+        "event_type": {"$nin": ["property.viewed", "enquiry.viewed"]},
+    }).sort("created_at", -1).limit(100)
     for a in await act_cursor.to_list(length=100):
         ev_type = a.get("event_type", "property.activity")
         if ev_type == "property.created":

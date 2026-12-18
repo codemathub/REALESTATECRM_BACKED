@@ -460,20 +460,6 @@ async def get_enquiry(
     doc["has_active_meeting"] = active_m_cnt > 0
     if active_m_cnt == 0 and doc.get("status") == "meeting_scheduled":
         doc["status"] = "follow_up"
-    if current_user.get("role") in ("admin", "super_admin"):
-        try:
-            await log_activity(
-                db=db,
-                event_type="enquiry.viewed",
-                entity_type="enquiry",
-                entity_id=doc["enquiry_id"],
-                actor_id=str(current_user["_id"]),
-                actor_name=current_user.get("full_name") or current_user.get("email") or "Admin",
-                actor_role=current_user.get("role", "admin"),
-                details={"message": f"Viewed enquiry {doc['enquiry_id']}"},
-            )
-        except Exception:
-            pass
     return enquiry_doc_to_response(doc)
 
 
@@ -1140,6 +1126,7 @@ async def get_enquiry_timeline(
     activity_cursor = db.activity_events.find({
         "entity_type": "enquiry",
         "entity_id": doc["enquiry_id"],
+        "event_type": {"$nin": ["enquiry.viewed", "property.viewed"]},
     }).sort("created_at", -1).limit(100)
     for act in await activity_cursor.to_list(length=100):
         ev_type = str(act.get("event_type") or "action")

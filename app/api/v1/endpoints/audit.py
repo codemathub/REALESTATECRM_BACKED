@@ -213,7 +213,7 @@ async def get_audit_logs(
     if page is not None:
         skip = (page - 1) * limit
     current_page = (skip // limit) + 1 if limit > 0 else 1
-    query: dict = {}
+    query: dict = {"event_type": {"$nin": ["enquiry.viewed", "property.viewed"]}}
 
     cat = (category or "").lower()
     if cat:

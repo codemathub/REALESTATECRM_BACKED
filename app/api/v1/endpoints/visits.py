@@ -174,11 +174,23 @@ async def create_visit(
                 detail="A visit is already scheduled for this customer and property. Please reschedule the existing visit instead.",
             )
 
-        # Guard 1b: Block visit scheduling if a Deal is in Closing or Closed for this customer + property
-        if enquiry.get("status") in ("deal_closed", "closing_initiated", "fulfilled") or prop.get("status") in ("rented", "sold"):
+        # Guard 1b: Block visit scheduling if a Deal is in Closing or Closed or a Meeting was marked Successful
+        if enquiry.get("status") in ("deal_closed", "closing", "closing_initiated", "fulfilled", "aborted") or prop.get("status") in ("rented", "sold"):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="A deal is already in Closing or Closed for this customer and property. Scheduling is disabled unless the deal is aborted.",
+                detail="A deal is already in Closing or Closed for this enquiry/property. Scheduling is locked unless the deal is aborted.",
+            )
+        enq_deal_or_win = await db.deals.find_one({"enquiry_id": enquiry["enquiry_id"], "deal_stage": {"$in": ["closing", "closed"]}}) or await db.meetings.find_one({"enquiry_id": enquiry["enquiry_id"], "status": "deal_closed"})
+        if enq_deal_or_win:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This enquiry already has a successful meeting or closing deal. Scheduling is locked unless aborted.",
+            )
+        prop_deal_or_win = await db.deals.find_one({"property_id": prop["property_id"], "deal_stage": {"$in": ["closing", "closed"]}}) or await db.meetings.find_one({"property_id": prop["property_id"], "status": "deal_closed"})
+        if prop_deal_or_win:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This property already has a successful meeting or closing deal. Scheduling is locked unless aborted.",
             )
 
         # Guard 1c: Block visit scheduling if an active Meeting is already scheduled for this customer + property
