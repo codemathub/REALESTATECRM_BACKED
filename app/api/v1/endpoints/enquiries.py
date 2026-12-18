@@ -386,11 +386,6 @@ async def get_enquiry(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
     if role == "executive" and not _can_executive_access_enquiry(doc, str(current_user["_id"])):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This enquiry is assigned to another executive.")
-    if doc.get("status") in ("deal_closed", "aborted", "closing") and role != "super_admin":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"This enquiry is already {str(doc.get('status')).replace('_', ' ')} and cannot be modified.",
-        )
     active_m_cnt = await db.meetings.count_documents({
         "enquiry_id": doc["enquiry_id"],
         "status": {"$in": ["scheduled", "confirmed", "rescheduled", "meeting_followup"]},
@@ -567,6 +562,13 @@ async def update_enquiry(
     update_fields["updated_by"] = str(current_user["_id"])
 
     await db.enquiries.update_one({"enquiry_id": doc["enquiry_id"]}, {"$set": update_fields})
+    if doc.get("customer_id") and ("lead_source" in update_fields or "lead_source_other" in update_fields):
+        cust_sync: dict = {"updated_at": now}
+        if "lead_source" in update_fields:
+            cust_sync["lead_source"] = update_fields["lead_source"]
+        if "lead_source_other" in update_fields and update_fields["lead_source_other"] is not None:
+            cust_sync["lead_source_other"] = update_fields["lead_source_other"]
+        await db.customers.update_one({"customer_id": doc["customer_id"]}, {"$set": cust_sync})
     updated = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]})
 
     for loc in (update_fields.get("preferred_locations") or []):
@@ -624,11 +626,6 @@ async def change_enquiry_status(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
     if role == "executive" and not _can_executive_access_enquiry(doc, str(current_user["_id"])):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This enquiry is assigned to another executive.")
-    if doc.get("status") in ("deal_closed", "aborted", "closing") and role != "super_admin":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"This enquiry is already {str(doc.get('status')).replace('_', ' ')} and cannot be modified.",
-        )
 
     now = datetime.now(timezone.utc)
     update_doc: dict = {
@@ -1019,11 +1016,6 @@ async def get_enquiry_timeline(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
     if role == "executive" and not _can_executive_access_enquiry(doc, str(current_user["_id"])):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This enquiry is assigned to another executive.")
-    if doc.get("status") in ("deal_closed", "aborted", "closing") and role != "super_admin":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"This enquiry is already {str(doc.get('status')).replace('_', ' ')} and cannot be modified.",
-        )
 
     # Pre-fetch users to resolve real human names (never generic "Field Executive" or "Staff Member")
     users_list = await db.users.find({}).to_list(200)
@@ -1044,17 +1036,49 @@ async def get_enquiry_timeline(
     events = []
 
     # 1. Activity events
+    has_created_event = False
+    event_title_map = {
+        "enquiry.created": "Enquiry Created",
+        "enquiry.updated": "Enquiry Updated",
+        "enquiry.claimed": "Executive Assigned (Claimed)",
+        "enquiry.reassigned": "Assignment Changed",
+        "enquiry.status_changed": "Enquiry Status Updated",
+        "enquiry.mobile_visibility_updated": "Field Visibility Updated",
+        "visit.scheduled": "Visit Scheduled",
+        "visit.rescheduled": "Visit Rescheduled",
+        "visit.completed": "Visit Completed",
+        "visit.cancelled": "Visit Cancelled",
+        "visit.reassigned": "Visit Assigned",
+        "meeting.scheduled": "Meeting Scheduled",
+        "meeting.assigned": "Meeting Assigned",
+        "meeting.rescheduled": "Meeting Rescheduled",
+        "meeting.deal_closed": "Meeting Completed (Deal Closing)",
+        "meeting.followup": "Meeting Follow-up Logged",
+        "meeting.failed": "Meeting Marked Unsuccessful",
+        "meeting.field_notified": "Meeting Notes Submitted by Field Executive",
+        "followup.created": "Follow-up Created",
+        "followup.rescheduled": "Follow-up Rescheduled",
+        "followup.completed": "Follow-up Completed",
+        "followup.cancelled": "Follow-up Cancelled",
+        "deal.created": "Deal Created",
+        "deal.finalized": "Deal Closed",
+        "deal.abort_requested": "Deal Abort Requested",
+        "deal.abort_approved": "Deal Aborted",
+    }
     activity_cursor = db.activity_events.find({
         "entity_type": "enquiry",
         "entity_id": doc["enquiry_id"],
-    }).sort("created_at", -1).limit(50)
-    for act in await activity_cursor.to_list(length=50):
+    }).sort("created_at", -1).limit(100)
+    for act in await activity_cursor.to_list(length=100):
+        ev_type = str(act.get("event_type") or "action")
+        if ev_type == "enquiry.created":
+            has_created_event = True
         act_user_id = str(act.get("user_id") or act.get("actor_id") or "")
         # Privacy rule: Executives see only own activity notes unless Admin reassigned this lead
-        if role == "executive" and not is_reassigned and act.get("event_type") in ("enquiry.updated", "followup.created") and act_user_id and act_user_id != user_id_str:
+        if role == "executive" and not is_reassigned and ev_type in ("enquiry.updated", "followup.created") and act_user_id and act_user_id != user_id_str:
             continue
 
-        details = act.get("details", {})
+        details = act.get("details") or {}
         changed_fields = details.get("updated_fields")
         desc = details.get("message") or details.get("remarks") or details.get("reason") or details.get("notes") or (
             f"Changed from {details.get('old_status')} to {details.get('new_status')}" if "new_status" in details
@@ -1072,34 +1096,54 @@ async def get_enquiry_timeline(
         events.append({
             "id": str(act["_id"]),
             "type": "activity",
-            "event_type": act.get("event_type", "action"),
+            "event_type": ev_type,
             "actor_name": act_actor,
             "actor_role": act.get("actor_role") or "staff",
-            "title": act.get("event_type", "").replace(".", " ").title(),
+            "assigned_to_name": details.get("to") or details.get("assigned_to_name"),
+            "title": event_title_map.get(ev_type, ev_type.replace(".", " — ").replace("_", " ").title()),
             "description": desc or "Action recorded on enquiry",
+            "details": details,
             "timestamp": ts.isoformat() if ts else None,
         })
 
-    # 2. Visits linked to this enquiry
-    visits_cursor = db.visits.find({"enquiry_id": doc["enquiry_id"]}).sort("created_at", -1).limit(20)
-    for v in await visits_cursor.to_list(length=20):
-        v_title = f"Site Visit #{v.get('visit_id')} • {v.get('property_society') or v.get('property_id')}"
-        v_desc = f"Status: {v.get('status', '').title()}"
-        if v.get("outcome"):
-            v_desc += f" | Outcome: {v.get('outcome')}"
-        if v.get("remarks"):
-            v_desc += f" | Remarks: {v.get('remarks')}"
+    if not has_created_event and doc.get("created_at"):
+        c_ts = ensure_utc(doc.get("created_at"))
+        c_actor = user_name_map.get(str(doc.get("created_by") or "")) or doc.get("created_by_name") or fallback_user_name
+        events.append({
+            "id": f"enq-created-{doc['enquiry_id']}",
+            "type": "activity",
+            "event_type": "enquiry.created",
+            "actor_name": c_actor,
+            "actor_role": "staff",
+            "title": "Enquiry Created",
+            "description": f"Created enquiry for {doc.get('customer_name') or doc['enquiry_id']} ({doc.get('looking_for') or 'Requirement'})",
+            "details": {"looking_for": doc.get("looking_for"), "lead_source": doc.get("lead_source")},
+            "timestamp": c_ts.isoformat() if c_ts else None,
+        })
 
-        v_ts = ensure_utc(v.get("created_at") or v.get("scheduled_at"))
+    # 2. Visits linked to this enquiry
+    visits_cursor = db.visits.find({"enquiry_id": doc["enquiry_id"]}).sort("created_at", -1).limit(30)
+    for v in await visits_cursor.to_list(length=30):
+        v_status = str(v.get("status") or "scheduled").replace("_", " ").title()
+        v_title = f"Site Visit #{v.get('visit_id')} • {v.get('property_society') or v.get('property_id')} ({v_status})"
+        v_parts = [f"Status: {v_status}"]
+        if v.get("outcome"):
+            v_parts.append(f"Outcome: {v.get('outcome')}")
+        if v.get("remarks"):
+            v_parts.append(f"Notes: {v.get('remarks')}")
+        if v.get("reschedule_reason"):
+            v_parts.append(f"Reschedule Reason: {v.get('reschedule_reason')}")
+
+        v_ts = ensure_utc(v.get("completed_at") or v.get("updated_at") or v.get("created_at") or v.get("scheduled_at"))
         v_sched = ensure_utc(v.get("scheduled_at"))
         assigned_val = str(v.get("assigned_to") or "")
         claimed_val = str(v.get("claimed_by") or "")
         created_val = str(v.get("created_by") or "")
+        assigned_name = user_name_map.get(assigned_val) or v.get("assigned_to_name") or v.get("assigned_name")
         v_actor = (
-            user_name_map.get(assigned_val)
+            assigned_name
             or user_name_map.get(claimed_val)
             or user_name_map.get(created_val)
-            or v.get("assigned_name")
             or v.get("claimed_by_name")
             or current_user.get("full_name")
             or fallback_user_name
@@ -1107,11 +1151,22 @@ async def get_enquiry_timeline(
         events.append({
             "id": str(v["_id"]),
             "type": "visit",
-            "event_type": "site_visit",
+            "event_type": f"visit.{v.get('status', 'scheduled')}",
             "actor_name": v_actor,
-            "actor_role": "executive",
+            "actor_role": "field_executive" if assigned_val else "executive",
+            "assigned_to_name": assigned_name,
             "title": v_title,
-            "description": v_desc,
+            "description": " | ".join(v_parts),
+            "details": {
+                "visit_id": v.get("visit_id"),
+                "property_id": v.get("property_id"),
+                "status": v.get("status"),
+                "outcome": v.get("outcome"),
+                "remarks": v.get("remarks"),
+                "reschedule_reason": v.get("reschedule_reason"),
+                "scheduled_by_name": v.get("scheduled_by_name") or user_name_map.get(created_val),
+                "assigned_to_name": assigned_name,
+            },
             "timestamp": v_ts.isoformat() if v_ts else None,
             "scheduled_at": v_sched.isoformat() if v_sched else None,
         })
@@ -1205,21 +1260,23 @@ async def get_enquiry_timeline(
     if deal_ids:
         deal_act_cursor = db.activity_events.find({
             "entity_type": "deal",
-            "entity_id": {"": deal_ids},
+            "entity_id": {"$in": deal_ids},
         }).sort("created_at", -1).limit(50)
         for act in await deal_act_cursor.to_list(length=50):
             details = act.get("details", {})
             desc = details.get("message") or details.get("reason") or details.get("remarks") or ""
             ts = ensure_utc(act.get("created_at"))
             act_actor = act.get("actor_name") or current_user.get("full_name") or fallback_user_name
+            ev_type = str(act.get("event_type") or "deal.activity")
             events.append({
                 "id": str(act["_id"]),
                 "type": "deal",
-                "event_type": act.get("event_type", "deal.activity"),
+                "event_type": ev_type,
                 "actor_name": act_actor,
                 "actor_role": act.get("actor_role") or "staff",
-                "title": str(act.get("event_type", "deal.activity")).replace(".", " ").replace("_", " ").title(),
+                "title": event_title_map.get(ev_type, ev_type.replace(".", " — ").replace("_", " ").title()),
                 "description": desc or "Deal activity recorded",
+                "details": details,
                 "timestamp": ts.isoformat() if ts else None,
             })
 

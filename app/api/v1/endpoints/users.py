@@ -231,14 +231,25 @@ async def _process_user_invitation(
 @router.get("", response_model=List[UserResponse], summary="List users (role-filtered)")
 async def list_users(
     role: str = None,
-    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     db = get_database()
     query = {}
 
-    # Admins can see Executive, Field Sales, and Admin accounts
-    if current_user["role"] == "admin":
+    caller_role = (current_user.get("role") or "").lower()
+    # Executives can list active assignable staff (Field Executives, Executives, Admins)
+    if caller_role == "executive":
+        allowed = ["executive", "field_executive", "admin"]
+        query["account_status"] = "active"
+        if role and role in allowed:
+            query["role"] = role
+        else:
+            query["role"] = {"$in": allowed}
+    elif caller_role == "admin":
+        # Admins can see Executive, Field Sales, and Admin accounts
         query["role"] = {"$in": ["executive", "field_executive", "admin"]}
+        if role and role in ["executive", "field_executive", "admin"]:
+            query["role"] = role
     elif role:
         query["role"] = role
 

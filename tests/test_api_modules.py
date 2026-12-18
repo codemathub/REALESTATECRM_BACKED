@@ -545,6 +545,46 @@ def test_e2e_guardrails_and_isolation():
             assert r_comp2.status_code == 200 and r_comp2.json()["remarks"] == "Completed via notes alias"
         finally:
             fu_mod.get_database = orig_fu_db
+
+        # 21. Executive can list active Field Executives, assign a meeting, Field Exec sends notes, and Enquiry timeline stays accessible
+        import backend.app.api.v1.endpoints.users as usr_mod
+        orig_usr_db = usr_mod.get_database
+        usr_mod.get_database = lambda: fake_db
+        try:
+            from bson import ObjectId
+            fe_oid = ObjectId()
+            fe_user = {
+                "_id": fe_oid,
+                "full_name": "Ravi Field",
+                "email": "ravi@test.com",
+                "role": "field_executive",
+                "account_status": "active",
+            }
+            fake_db.users.docs.append(fe_user)
+            app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[0]  # Exec A
+            r_u = client.get("/api/v1/users")
+            assert r_u.status_code == 200 and any(u["role"] == "field_executive" for u in r_u.json())
+
+            app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin
+            r_assign = client.post(f"/api/v1/meetings/{ma_id}/assign", json={
+                "responsible_user_id": str(fe_oid),
+                "notes": "Please verify keys and meet buyer",
+            })
+            assert r_assign.status_code == 200 and r_assign.json()["responsible_user_id"] == str(fe_oid)
+
+            app.dependency_overrides[get_current_user] = lambda: fe_user
+            r_fe_list = client.get("/api/v1/meetings")
+            assert r_fe_list.status_code == 200 and any(m["id"] == ma_id for m in r_fe_list.json()["items"])
+            r_fe_notes = client.post(f"/api/v1/meetings/{ma_id}/notify-executive", json={
+                "notes": "Client liked the flat and wants token tomorrow",
+            })
+            assert r_fe_notes.status_code == 200 and "Client liked" in r_fe_notes.json()["field_notes"]
+
+            app.dependency_overrides[get_current_user] = lambda: fake_db.users.docs[3]  # Admin
+            r_tl = client.get("/api/v1/enquiries/ENQ00001/timeline")
+            assert r_tl.status_code == 200 and len(r_tl.json()["events"]) > 0
+        finally:
+            usr_mod.get_database = orig_usr_db
     finally:
         app.dependency_overrides.clear()
         v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database, e_mod.get_database = orig_v, orig_m, orig_d, orig_p, orig_e

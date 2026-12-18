@@ -33,6 +33,11 @@ class MeetingFieldNotifyRequest(BaseModel):
     notes: str = Field(..., min_length=3)
 
 
+class MeetingAssignRequest(BaseModel):
+    responsible_user_id: str = Field(..., min_length=1)
+    notes: Optional[str] = None
+
+
 class MeetingResponse(BaseModel):
     id: str
     enquiry_id: str

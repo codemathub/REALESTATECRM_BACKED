@@ -1,6 +1,7 @@
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, Optional
 
+from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from backend.app.api.v1.endpoints.enquiries import get_enquiry_doc
@@ -9,6 +10,7 @@ from backend.app.core.database import get_database
 from backend.app.core.datetime_utils import ensure_utc
 from backend.app.core.deps import get_current_user, require_roles
 from backend.app.schemas.meeting import (
+    MeetingAssignRequest,
     MeetingCompleteRequest,
     MeetingCreate,
     MeetingFieldNotifyRequest,
@@ -541,6 +543,122 @@ async def complete_meeting(
         actor_role=actor_role,
         details={"meeting_id": meeting_id, "enquiry_id": meeting["enquiry_id"], "outcome": payload.outcome, "reason": payload.reason, "message": msg},
     )
+    return _serialize_meeting(updated)
+
+
+@router.post("/{meeting_id}/assign", response_model=MeetingResponse)
+async def assign_meeting(
+    meeting_id: str,
+    payload: MeetingAssignRequest,
+    current_user: Dict[str, Any] = Depends(require_roles(["super_admin", "admin", "executive"])),
+):
+    """Assign or reassign a scheduled meeting to an eligible active user (Self, Executive, Field Executive, or Admin)."""
+    db = get_database()
+    meeting = await _get_meeting_doc(db, meeting_id)
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    canonical_id = meeting["id"]
+
+    if meeting.get("status") in ("deal_closed", "meeting_fail", "cancelled"):
+        raise HTTPException(status_code=400, detail="Completed or cancelled meetings cannot be reassigned.")
+
+    actor_id = str(current_user["_id"])
+    actor_name = current_user.get("full_name") or current_user.get("email") or "User"
+    actor_role = (current_user.get("role") or "executive").lower()
+
+    if actor_role == "executive":
+        enq = await get_enquiry_doc(db, meeting["enquiry_id"])
+        owner_id = (enq or {}).get("claimed_by") or (enq or {}).get("assigned_to")
+        if meeting.get("scheduled_by_id") != actor_id and meeting.get("responsible_user_id") != actor_id and owner_id != actor_id:
+            raise HTTPException(status_code=403, detail="Only the assigned Executive or Admin can assign this meeting.")
+
+    target_uid = payload.responsible_user_id.strip()
+    target_user = await db.users.find_one({"_id": ObjectId(target_uid)}) if ObjectId.is_valid(target_uid) else None
+    if not target_user:
+        raise HTTPException(status_code=404, detail="Selected user was not found.")
+    if str(target_user.get("account_status", "active")).lower() != "active":
+        raise HTTPException(status_code=400, detail="Cannot assign a meeting to an inactive user.")
+    target_role = str(target_user.get("role") or "").lower()
+    allowed_target_roles = (
+        ["executive", "field_executive", "admin"]
+        if actor_role == "executive"
+        else ["super_admin", "admin", "executive", "field_executive"]
+    )
+    if target_role not in allowed_target_roles:
+        raise HTTPException(status_code=403, detail="You do not have permission to assign this meeting to the selected role.")
+
+    sched_utc = ensure_utc(meeting.get("scheduled_at")) if meeting.get("scheduled_at") else None
+    if sched_utc:
+        await check_assignee_time_conflict(db, str(target_user["_id"]), sched_utc, exclude_meeting_id=canonical_id)
+
+    prev_uid = str(meeting.get("responsible_user_id") or "")
+    prev_name = meeting.get("responsible_user_name") or "Unassigned"
+    new_uid = str(target_user["_id"])
+    new_name = target_user.get("full_name") or target_user.get("email") or "Staff"
+    now = datetime.now(timezone.utc)
+
+    update_set: Dict[str, Any] = {
+        "responsible_user_id": new_uid,
+        "responsible_user_name": new_name,
+        "assigned_by_id": actor_id,
+        "assigned_by_name": actor_name,
+        "assigned_at": now,
+        "updated_at": now,
+    }
+    if payload.notes and payload.notes.strip():
+        update_set["notes"] = payload.notes.strip()
+
+    updated = await db.meetings.find_one_and_update(
+        {"id": canonical_id},
+        {"$set": update_set},
+        return_document=True,
+    )
+
+    if prev_uid and prev_uid != new_uid:
+        await db.notifications.update_many(
+            {
+                "user_id": prev_uid,
+                "entity_type": "enquiry",
+                "entity_id": meeting["enquiry_id"],
+                "notification_type": {"$in": ["meeting_scheduled", "meeting_assigned"]},
+                "is_read": False,
+            },
+            {"$set": {"is_read": True, "read_at": now}},
+        )
+
+    await create_in_app_notification(
+        db=db,
+        user_id=new_uid,
+        title=f"Meeting {canonical_id} Assigned to You",
+        body=f"{actor_name} assigned Meeting {canonical_id} ({meeting.get('customer_name') or meeting['enquiry_id']}) to you.",
+        notification_type="meeting_assigned",
+        entity_type="enquiry",
+        entity_id=meeting["enquiry_id"],
+    )
+
+    msg = f"Meeting {canonical_id} assigned from {prev_name} to {new_name} by {actor_name}"
+    if payload.notes and payload.notes.strip():
+        msg += f" — Instructions: {payload.notes.strip()}"
+    for ent_type, ent_id in [("meeting", canonical_id), ("enquiry", meeting["enquiry_id"]), ("property", meeting.get("property_id"))]:
+        if ent_id:
+            await log_activity(
+                db=db,
+                event_type="meeting.assigned",
+                entity_type=ent_type,
+                entity_id=ent_id,
+                actor_id=actor_id,
+                actor_name=actor_name,
+                actor_role=actor_role,
+                details={
+                    "meeting_id": canonical_id,
+                    "enquiry_id": meeting["enquiry_id"],
+                    "from": prev_name,
+                    "to": new_name,
+                    "assigned_to_name": new_name,
+                    "notes": payload.notes.strip() if payload.notes else None,
+                    "message": msg,
+                },
+            )
     return _serialize_meeting(updated)
 
 
