@@ -309,6 +309,16 @@ async def create_enquiry(
             detail="Client name and phone number are required.",
         )
 
+    resolved_looking_for = (
+        (enq_in.looking_for or "").strip()
+        or ", ".join([str(c).strip() for c in (enq_in.configurations or []) if str(c).strip()])
+    )
+    if not resolved_looking_for:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please select or enter at least one property configuration (e.g. 2 BHK).",
+        )
+
     resolved_alt = (enq_in.alternate_phone or (customer or {}).get("alternate_phone") or "").strip() or None
     resolved_wa = (enq_in.whatsapp_phone or (customer or {}).get("whatsapp_phone") or "").strip() or None
     resolved_type = enq_in.customer_type or (customer or {}).get("customer_type") or "tenant"
@@ -320,6 +330,8 @@ async def create_enquiry(
 
     doc = enq_in.model_dump()
     doc["enquiry_id"] = enquiry_id
+    doc["looking_for"] = resolved_looking_for
+    doc["configurations"] = enq_in.configurations or [s.strip() for s in resolved_looking_for.split(",") if s.strip()]
     doc["customer_id"] = (customer.get("customer_id") or str(customer["_id"])) if customer else None
     doc["customer_name"] = resolved_name
     doc["customer_phone"] = resolved_phone

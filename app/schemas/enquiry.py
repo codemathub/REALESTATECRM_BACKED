@@ -28,7 +28,7 @@ class EnquiryBase(BaseModel):
     whatsapp_phone: Optional[str] = None
     customer_type: Literal["tenant", "buyer"] = "tenant"
     transaction_type: Literal["rent", "sale"] = "rent"
-    looking_for: str = Field(..., min_length=1, description="e.g. 2 BHK, 3 BHK")
+    looking_for: Optional[str] = Field(None, description="e.g. 2 BHK, 3 BHK")
     configurations: List[str] = Field(default_factory=list)
     preferred_locations: List[str] = Field(default_factory=list)
     preferred_societies: List[str] = Field(default_factory=list)
