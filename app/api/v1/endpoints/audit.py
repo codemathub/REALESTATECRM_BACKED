@@ -582,10 +582,14 @@ async def get_15_day_policy_lifecycle(
     video_entry = checklist.get("video_collected") or {}
     posted_entry = checklist.get("posted_listed") or {}
 
-    visits = await db.visits.find({"property_id": pid}).sort("created_at", 1).to_list(100)
-    meetings = await db.meetings.find({"property_id": pid}).sort("created_at", 1).to_list(100)
-    deals = await db.deals.find({"property_id": pid}).sort("created_at", 1).to_list(50)
-    act_events = await db.activity_events.find({"entity_type": "property", "entity_id": pid}).sort("created_at", 1).to_list(200)
+    visits = await db.visits.find({"property_id": pid}).sort("created_at", -1).to_list(100)
+    meetings = await db.meetings.find({"property_id": pid}).sort("created_at", -1).to_list(100)
+    deals = await db.deals.find({"property_id": pid}).sort("created_at", -1).to_list(50)
+    act_events = await db.activity_events.find({
+        "entity_type": "property",
+        "entity_id": pid,
+        "event_type": {"$nin": ["property.viewed", "enquiry.viewed"]},
+    }).sort("created_at", -1).to_list(200)
 
     milestones = [
         {

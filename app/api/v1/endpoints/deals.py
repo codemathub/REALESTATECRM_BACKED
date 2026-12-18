@@ -762,7 +762,12 @@ async def get_deal_timeline(
     if prop_id and prop_id != "OTHER":
         or_clauses.append({"entity_type": "property", "entity_id": prop_id})
 
-    logs = await db.activity_events.find({"$or": or_clauses}).sort("created_at", 1).to_list(length=400)
+    logs = await db.activity_events.find({
+        "$and": [
+            {"$or": or_clauses},
+            {"event_type": {"$nin": ["enquiry.viewed", "property.viewed"]}},
+        ]
+    }).sort("created_at", -1).to_list(length=400)
     seen_keys = set()
     timeline_items = []
     _PLAIN_EVENT_MAP = {
