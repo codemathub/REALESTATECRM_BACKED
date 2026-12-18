@@ -628,6 +628,71 @@ def test_e2e_guardrails_and_isolation():
         dos_data = r_dos.json()
         assert dos_data["enquiry"]["enquiry_id"] == sa_id_1
         assert any(o["enquiry_id"] == sa_id_2 for o in dos_data["other_active_enquiries"])
+
+        # 23. Full standalone lifecycle: Visit -> Complete -> Meeting -> Close Deal -> Finalize (with customer_id=None)
+        r_sv = client.post("/api/v1/visits", json={
+            "enquiry_id": sa_id_1,
+            "property_id": "PROP0001",
+            "scheduled_at": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
+            "visit_mode": "self",
+        })
+        assert r_sv.status_code == 201 and r_sv.json()["customer_id"] is None
+        sa_vid = r_sv.json()["visit_id"]
+        next(v for v in fake_db.visits.docs if v.get("visit_id") == sa_vid)["scheduled_at"] = datetime.now(timezone.utc) - timedelta(minutes=5)
+        r_svc = client.post(f"/api/v1/visits/{sa_vid}/complete", json={
+            "outcome": "Interested",
+            "remarks": "Standalone client liked the flat",
+        })
+        assert r_svc.status_code == 200
+
+        r_sm = client.post("/api/v1/meetings", json={
+            "enquiry_id": sa_id_1,
+            "property_id": "PROP0001",
+            "scheduled_at": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
+            "notes": "Token discussion",
+        })
+        assert r_sm.status_code == 201
+        sa_mid = r_sm.json()["id"]
+        next(m for m in fake_db.meetings.docs if m.get("id") == sa_mid)["scheduled_at"] = datetime.now(timezone.utc) - timedelta(minutes=5)
+        r_smc = client.post(f"/api/v1/meetings/{sa_mid}/complete", json={
+            "outcome": "deal_closed",
+            "notes": "Token agreed",
+            "token_amount": 25000,
+        })
+        assert r_smc.status_code == 200
+
+        r_sd = client.post(f"/api/v1/enquiries/{sa_id_1}/close-deal", json={
+            "property_id": "PROP0001",
+            "deal_amount": 25000,
+            "final_price": 25000,
+            "token_amount": 25000,
+            "conversion_type": "direct_property",
+        })
+        assert r_sd.status_code in (200, 201) and r_sd.json()["customer_id"] is None
+        sa_did = r_sd.json()["deal_id"]
+        r_chk_d = client.patch(f"/api/v1/deals/{sa_did}/checklist", json={
+            "token_checklist": {"token_received": True, "token_receipt_shared": True},
+            "doc_checklist": {
+                "aadhaar_first_party": True,
+                "aadhaar_second_party": True,
+                "pan_or_id": True,
+                "rent_agreement_signed": True,
+                "police_verification": True,
+                "society_noc_move_in": True,
+            },
+            "tenure_months": 11,
+            "lock_in_months": 6,
+            "agreement_start_date": datetime.now(timezone.utc).isoformat(),
+            "first_party_name": "Vikram Malhotra",
+            "first_party_phone": "9820011122",
+            "second_party_name": "Karan Mehta",
+            "second_party_phone": "9811122233",
+            "final_payment_amount": 25000,
+            "final_payment_date": datetime.now(timezone.utc).isoformat(),
+        })
+        assert r_chk_d.status_code == 200
+        r_fin = client.post(f"/api/v1/deals/{sa_did}/finalize")
+        assert r_fin.status_code == 200 and r_fin.json()["deal_stage"] == "closed"
     finally:
         app.dependency_overrides.clear()
         v_mod.get_database, m_mod.get_database, d_mod.get_database, p_mod.get_database, e_mod.get_database = orig_v, orig_m, orig_d, orig_p, orig_e
