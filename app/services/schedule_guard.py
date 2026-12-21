@@ -11,15 +11,15 @@ async def check_assignee_time_conflict(
     exclude_visit_id: Optional[str] = None,
     exclude_meeting_id: Optional[str] = None,
 ) -> None:
-    """Block scheduling or rescheduling a visit/meeting if the same executive already has an active visit/meeting within ±29 minutes."""
+    """Block scheduling or rescheduling a visit/meeting if the same executive already has an active visit/meeting within ±10 minutes."""
     if not assignee_id:
         return
     uid = str(assignee_id).strip()
     if not uid:
         return
 
-    window_start = scheduled_utc - timedelta(minutes=29)
-    window_end = scheduled_utc + timedelta(minutes=29)
+    window_start = scheduled_utc - timedelta(minutes=10)
+    window_end = scheduled_utc + timedelta(minutes=10)
 
     visit_query: dict = {
         "assigned_to": uid,

@@ -68,6 +68,8 @@ async def _get_meeting_doc(db, meeting_id: str) -> Optional[Dict[str, Any]]:
         doc = await db.meetings.find_one({"id": clean_id.upper()})
     if not doc:
         doc = await db.meetings.find_one({"meeting_id": clean_id.upper()})
+    if not doc and ObjectId.is_valid(clean_id):
+        doc = await db.meetings.find_one({"_id": ObjectId(clean_id)})
     return doc
 
 

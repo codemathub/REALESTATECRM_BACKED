@@ -1441,7 +1441,11 @@ async def get_enquiry_dossier(
     followups_docs = await db.followups.find({"enquiry_id": eid}).sort("scheduled_at", -1).limit(50).to_list(length=50)
 
     def _clean(item: dict) -> dict:
-        out = {**item, "id": str(item["_id"])}
+        out = {**item}
+        if not out.get("id"):
+            out["id"] = str(item["_id"])
+        elif str(out.get("id", "")).upper().startswith("MTG") and not out.get("meeting_id"):
+            out["meeting_id"] = out["id"]
         out.pop("_id", None)
         for k, v in list(out.items()):
             if isinstance(v, datetime):
