@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 from typing import List
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
@@ -26,8 +26,8 @@ class Settings(BaseSettings):
     # JWT Security
     SECRET_KEY: str
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440  # 24 hours (prevents sudden 15-minute credential expiration during admin work)
-    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 525600  # 365 days (persists until explicit logout, password change, or deactivation)
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 3650  # 10 years (revoked on logout/password reset/deactivation)
 
     # Initial Super Admin (Loaded strictly from .env)
     AUTHORIZED_ADMIN_EMAIL: str | None = None
