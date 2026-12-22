@@ -130,8 +130,8 @@ async def schedule_meeting(
     enq_id = enquiry["enquiry_id"]
     prop_id = "OTHER" if is_outside_prop else prop["property_id"]
 
-    # Guard: Block meeting scheduling if a Deal is already in Closing or Closed (or property is rented/sold) or a successful meeting exists
-    if (not is_outside_prop and prop.get("status") in ("rented", "sold")) or enquiry.get("status") in ("deal_closed", "closing", "closing_initiated", "fulfilled", "aborted"):
+    # Guard: Block meeting scheduling if a Deal is already in Closing or Closed (or property is rented/sold/reserved/unavailable) or a successful meeting exists
+    if (not is_outside_prop and prop.get("status") in ("rented", "sold", "reserved", "archived", "unavailable")) or enquiry.get("status") in ("deal_closed", "closing", "closing_initiated", "fulfilled", "aborted"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A deal is already in Closing or Closed for this enquiry/property. Scheduling is locked unless the deal is aborted.",

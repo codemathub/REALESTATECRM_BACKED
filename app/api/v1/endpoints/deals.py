@@ -242,13 +242,14 @@ async def finalize_deal(
         )
 
     # Guard 5b: Strictly block moving to Closed Deal unless 100% of compulsory docs are verified
-    # Compulsory: Aadhaar (1st & 2nd party), Passport Photos (Owner & Client), Rent/Sale Agreement, Police Verification
-    # Optional: PAN Cards (Owner & Client), Family Photo (Client)
+    # Compulsory: Aadhaar (1st & 2nd party), Passport Photos (Owner & Client), Family Photo (Client), Rent/Sale Agreement, Police Verification
+    # Optional: PAN Cards (Owner & Client)
     req_docs = [
         "aadhaar_first_party",
         "aadhaar_second_party",
         "passport_photo_owner",
         "passport_photo_client",
+        "family_photo_client",
         "rent_agreement_signed",
         "police_verification",
     ]
@@ -668,6 +669,22 @@ async def delete_deal(
         raise HTTPException(status_code=400, detail=f"This deal is already {deal.get('deal_stage')}.")
 
     await db.deals.delete_one({"deal_id": deal["deal_id"]})
+    now = datetime.now(timezone.utc)
+    if deal.get("property_id") and deal["property_id"] != "OTHER" and deal.get("deal_stage") == "closing":
+        other_active = await db.deals.find_one({
+            "property_id": deal["property_id"],
+            "deal_stage": {"$in": ["closing", "closed"]},
+        })
+        if not other_active:
+            await db.properties.update_one(
+                {"property_id": deal["property_id"]},
+                {"$set": {"status": "available", "closed_enquiry_id": None, "updated_at": now}},
+            )
+    if deal.get("enquiry_id") and deal.get("deal_stage") == "closing":
+        await db.enquiries.update_one(
+            {"enquiry_id": deal["enquiry_id"], "status": {"$in": ["closing", "closing_initiated"]}},
+            {"$set": {"status": "in_progress", "updated_at": now}},
+        )
     actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"
     await log_activity(
         db=db,
@@ -726,6 +743,31 @@ async def update_deal_admin(
     actor_name = current_user.get("full_name") or current_user.get("email") or "Admin"
 
     await db.deals.update_one({"_id": deal["_id"]}, {"$set": updates})
+    if "deal_stage" in updates and deal.get("property_id") and deal["property_id"] != "OTHER":
+        new_stage = str(updates["deal_stage"]).lower()
+        prop_id_val = deal["property_id"]
+        if new_stage == "closing":
+            await db.properties.update_one(
+                {"property_id": prop_id_val},
+                {"$set": {"status": "reserved", "closed_enquiry_id": deal.get("enquiry_id"), "updated_at": now, "updated_by": actor_id}},
+            )
+        elif new_stage == "closed":
+            target_st = "rented" if str(deal.get("transaction_type") or "rent").lower() == "rent" else "sold"
+            await db.properties.update_one(
+                {"property_id": prop_id_val},
+                {"$set": {"status": target_st, "is_external": False, "closed_deal_at": now, "closed_enquiry_id": deal.get("enquiry_id"), "updated_at": now, "updated_by": actor_id}},
+            )
+        elif new_stage in ("aborted", "voided"):
+            other_active = await db.deals.find_one({
+                "property_id": prop_id_val,
+                "deal_id": {"$ne": deal["deal_id"]},
+                "deal_stage": {"$in": ["closing", "closed"]},
+            })
+            if not other_active:
+                await db.properties.update_one(
+                    {"property_id": prop_id_val},
+                    {"$set": {"status": "available", "closed_deal_at": None, "closed_enquiry_id": None, "updated_at": now, "updated_by": actor_id}},
+                )
     await log_activity(
         db=db,
         entity_type="deal",

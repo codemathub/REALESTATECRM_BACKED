@@ -194,7 +194,7 @@ async def create_visit(
             )
 
         # Guard 1b: Block visit scheduling if a Deal is in Closing or Closed or a Meeting was marked Successful
-        if enquiry.get("status") in ("deal_closed", "closing", "closing_initiated", "fulfilled", "aborted") or prop.get("status") in ("rented", "sold"):
+        if enquiry.get("status") in ("deal_closed", "closing", "closing_initiated", "fulfilled", "aborted") or prop.get("status") in ("rented", "sold", "reserved", "archived", "unavailable"):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A deal is already in Closing or Closed for this enquiry/property. Scheduling is locked unless the deal is aborted.",
@@ -768,7 +768,7 @@ async def complete_visit(
             target_prop_status = "rented" if trans_type == "rent" else "sold"
             await db.properties.update_one(
                 {"property_id": prop["property_id"]},
-                {"$set": {"status": target_prop_status, "closed_deal_at": now, "closed_enquiry_id": enquiry["enquiry_id"], "updated_at": now}},
+                {"$set": {"status": target_prop_status, "is_external": False, "closed_deal_at": now, "closed_enquiry_id": enquiry["enquiry_id"], "updated_at": now}},
             )
             await db.enquiries.update_one(
                 {"enquiry_id": enquiry["enquiry_id"]},

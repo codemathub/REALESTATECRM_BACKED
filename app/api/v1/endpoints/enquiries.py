@@ -759,8 +759,8 @@ async def close_enquiry_deal(
     if not enquiry:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Enquiry '{enquiry_id}' not found.")
 
-    if enquiry.get("status") == "deal_closed":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enquiry is already closed.")
+    if enquiry.get("status") in ("deal_closed", "closing", "closing_initiated"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Enquiry is already in closing or closed.")
 
     # 1. Look up property (or allow OTHER for broker_outer)
     prop_id_clean = payload.property_id.strip().upper()
@@ -773,19 +773,28 @@ async def close_enquiry_deal(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Property '{prop_id_clean}' does not exist in inventory.",
             )
+        prop_st = str(prop.get("status") or "").lower()
+        if prop_st in ("rented", "sold", "archived", "unavailable"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Property '{prop_id_clean}' is already {prop_st} and cannot be reserved for a new deal.",
+            )
+        if prop_st == "reserved" and prop.get("closed_enquiry_id") not in (None, "", enquiry["enquiry_id"]):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Property '{prop_id_clean}' is already reserved for another closing deal.",
+            )
 
-    # 2. Determine target status based on enquiry transaction type
+    # 2. Reserve property while deal is in 'closing' stage (becomes rented/sold on finalize)
     trans_type = enquiry.get("transaction_type", "rent").lower()
-    target_property_status = "rented" if trans_type == "rent" else "sold"
 
-    # 3. Update property status atomically (if real inventory property)
+    # 3. Update property status atomically to 'reserved' during Closing (if real inventory property)
     if prop:
         await db.properties.update_one(
             {"property_id": prop["property_id"]},
             {
                 "$set": {
-                    "status": target_property_status,
-                    "closed_deal_at": now,
+                    "status": "reserved",
                     "closed_enquiry_id": enquiry["enquiry_id"],
                     "updated_at": now,
                     "updated_by": str(current_user["_id"]),
@@ -911,6 +920,7 @@ async def close_enquiry_deal(
         )
 
     # 7. Broadcast in-app & push notification
+    target_property_status = "reserved"
     await broadcast_notification(
         db=db,
         target_roles=["super_admin", "admin"],
