@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, model_validator, field_validator
 from backend.app.services.property_service import validate_real_mobile
 
 
@@ -29,9 +29,11 @@ class PropertyBase(BaseModel):
     maintenance_amount: Optional[float] = Field(None, ge=0)
     additional_charges: List[AdditionalCharge] = Field(default_factory=list)
     
-    # Contacts
-    owner_name: str = Field(..., min_length=2, max_length=120)
-    owner_phone: str = Field(..., min_length=10, max_length=20)
+    # Contacts (optional for external broker properties until deal close)
+    is_external: bool = False
+    unavailable_reason: Optional[str] = None
+    owner_name: Optional[str] = Field(default="", max_length=120)
+    owner_phone: Optional[str] = Field(default="", max_length=20)
     agent_name: Optional[str] = None
     agent_phone: Optional[str] = None
     tenant_type: Optional[str] = None
@@ -65,18 +67,23 @@ class PropertyBase(BaseModel):
     policy_token_status: Literal["none", "collected_refundable", "refunded", "forfeited_client_fault"] = "none"
     policy_start_date: Optional[datetime] = None
 
-    @field_validator("owner_name")
-    @classmethod
-    def validate_owner_name(cls, v: str) -> str:
-        clean = v.strip()
-        if len(clean) < 2:
-            raise ValueError("Property owner name is compulsory and must be at least 2 characters.")
-        return clean
-
-    @field_validator("owner_phone")
-    @classmethod
-    def validate_owner_phone(cls, v: str) -> str:
-        return validate_real_mobile(v, field_name="Property owner mobile number")
+    @model_validator(mode="after")
+    def validate_owner_for_internal(self):
+        clean_name = (self.owner_name or "").strip()
+        clean_phone = (self.owner_phone or "").strip()
+        if not self.is_external:
+            if len(clean_name) < 2:
+                raise ValueError("Property owner name is compulsory and must be at least 2 characters.")
+            if not clean_phone:
+                raise ValueError("Property owner mobile number is compulsory.")
+            self.owner_phone = validate_real_mobile(clean_phone, field_name="Property owner mobile number")
+        else:
+            if clean_name and len(clean_name) < 2:
+                raise ValueError("Property owner name must be at least 2 characters.")
+            self.owner_name = clean_name
+            self.owner_phone = validate_real_mobile(clean_phone, field_name="Property owner mobile number") if clean_phone else ""
+        self.owner_name = clean_name
+        return self
 
     @field_validator("agent_phone")
     @classmethod
@@ -125,6 +132,8 @@ class PropertyUpdate(BaseModel):
     is_verified: Optional[bool] = None
     verification_checklist: Optional[Dict[str, Any]] = None
     priority_status: Optional[Literal["normal", "high", "top_priority"]] = None
+    is_external: Optional[bool] = None
+    unavailable_reason: Optional[str] = None
     policy_plan: Optional[Literal["none", "7_days", "15_days"]] = None
     policy_agreement_signed: Optional[bool] = None
     policy_token_amount: Optional[float] = Field(None, ge=0)
@@ -162,7 +171,7 @@ class PropertyResponse(PropertyBase):
     property_id: str = Field(..., description="5 uppercase letters + 3 digits, e.g. ABCDE123")
     display_prop_id: Optional[str] = None
     society_name: str
-    owner_phone_normalized: str
+    owner_phone_normalized: Optional[str] = ""
     agent_phone_normalized: Optional[str] = None
     verified_by: Optional[str] = None
     verified_by_name: Optional[str] = None

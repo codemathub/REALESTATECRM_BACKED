@@ -163,6 +163,7 @@ async def global_search(
 async def get_search_suggestions(
     q: str = Query("", min_length=0, description="Live query matching 1-3 chars/numbers or empty for recent"),
     entity: str = Query("all", pattern="^(all|property|customer|enquiry)$"),
+    external_only: Optional[bool] = Query(None, description="Filter suggestions to external properties when true"),
     limit: int = Query(8, ge=1, le=30),
     current_user: dict = Depends(get_current_user),
 ):
@@ -180,7 +181,11 @@ async def get_search_suggestions(
 
     # 1. Properties (exclude rented/sold/closed/archived from active search/select)
     if entity in ("all", "property") and role != "field_executive":
-        active_prop_filter = {"status": {"$nin": ["archived", "rented", "sold", "closed"]}}
+        active_prop_filter: dict = {"status": {"$nin": ["archived", "rented", "sold", "closed"]}}
+        if external_only is True:
+            active_prop_filter["is_external"] = True
+        elif external_only is False:
+            active_prop_filter["is_external"] = {"$ne": True}
         if term:
             prop_query = [
                 {"property_id": {"$regex": escaped, "$options": "i"}},
@@ -203,20 +208,24 @@ async def get_search_suggestions(
                 "entity_type": "property",
                 "title": f"{p.get('property_id')} • {p.get('society_name', '')}",
                 "subtitle": f"{p.get('property_type', '')} • ₹{p.get('expected_amount', 0):,.0f} ({p.get('transaction_type', '').upper()})",
-                "badge": p.get("status", "available").upper(),
+                "badge": "EXTERNAL" if p.get("is_external") else p.get("status", "available").upper(),
                 "extra": {
                     "property_id": p.get("property_id"),
                     "society_name": p.get("society_name"),
                     "property_type": p.get("property_type"),
                     "unit_number": p.get("unit_number"),
+                    "is_external": bool(p.get("is_external", False)),
                     "expected_amount": p.get("expected_amount"),
                     "owner_name": p.get("owner_name"),
                     "owner_phone": p.get("owner_phone"),
                 }
             })
 
-    # 2. Enquiries (isolated for executive; blocked for field_executive)
+    # 2. Enquiries (isolated for executive; blocked for field_executive; exclude closed/closing/aborted)
     if entity in ("all", "enquiry") and role != "field_executive":
+        active_enq_filter = {
+            "status": {"$nin": ["closing", "closing_initiated", "deal_closed", "aborted", "closed", "fulfilled", "not_interested", "cancelled"]}
+        }
         if term:
             enq_query = [
                 {"enquiry_id": {"$regex": escaped, "$options": "i"}},
@@ -226,9 +235,9 @@ async def get_search_suggestions(
             ]
             if phone_norm:
                 enq_query.append({"customer_phone_normalized": {"$regex": phone_norm}})
-            e_find: dict = {"$or": enq_query}
+            e_find: dict = {"$and": [active_enq_filter, {"$or": enq_query}]}
         else:
-            e_find = {"status": {"$nin": ["deal_closed", "aborted", "closed", "fulfilled"]}}
+            e_find = active_enq_filter
 
         if role == "executive":
             e_find = {

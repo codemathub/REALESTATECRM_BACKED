@@ -54,30 +54,13 @@ async def get_current_user_and_session(
             detail=f"Account is {user.get('account_status')}. Access revoked.",
         )
 
-    # Verify session exists and is active
+    # Verify session exists and is active (persists until explicit logout, password change, or deactivation)
     session = await db.sessions.find_one({"_id": session_obj_id})
     if not session or session.get("status") != "active":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session has been revoked or expired. Please sign in again.",
+            detail="Session has been revoked or signed out. Please sign in again.",
         )
-
-    # Authoritative 7-Day Inactivity Check (PRD Section 3.5 & 12.1)
-    last_activity = session.get("last_activity_at")
-    if last_activity:
-        if last_activity.tzinfo is None:
-            last_activity = last_activity.replace(tzinfo=timezone.utc)
-        time_since_activity = datetime.now(timezone.utc) - last_activity
-        if time_since_activity > timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS):
-            # Expire session on backend
-            await db.sessions.update_one(
-                {"_id": session_obj_id},
-                {"$set": {"status": "expired", "expired_reason": "7_day_inactivity"}}
-            )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Session expired due to 7 days of inactivity. Please sign in again.",
-            )
 
     # Touch last_activity_at
     await db.sessions.update_one(

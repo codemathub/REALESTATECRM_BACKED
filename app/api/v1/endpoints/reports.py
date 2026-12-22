@@ -30,11 +30,12 @@ async def get_report_kpis(
     today_end = today_start + timedelta(days=1)
     week_start = now - timedelta(days=7)
 
-    # 1. Properties
-    total_props = await db.properties.count_documents({})
-    avail_props = await db.properties.count_documents({"status": "available"})
-    rented_props = await db.properties.count_documents({"status": "rented"})
-    sold_props = await db.properties.count_documents({"status": "sold"})
+    # 1. Properties (exclude external properties from internal/available/total counts until deal closes and shifts to internal)
+    internal_filter = {"is_external": {"$ne": True}}
+    total_props = await db.properties.count_documents({"status": {"$in": ["available", "rented", "sold"]}, **internal_filter})
+    avail_props = await db.properties.count_documents({"status": "available", **internal_filter})
+    rented_props = await db.properties.count_documents({"status": "rented", **internal_filter})
+    sold_props = await db.properties.count_documents({"status": "sold", **internal_filter})
     arch_props = await db.properties.count_documents({"status": "archived"})
 
     # 2. Enquiries
@@ -328,7 +329,7 @@ async def get_report_drilldown(
 
     elif metric in ["available_properties", "rented_properties", "sold_properties"]:
         status_target = metric.replace("_properties", "")
-        docs = await db.properties.find({"status": status_target}).sort("updated_at", -1).limit(limit).to_list(limit)
+        docs = await db.properties.find({"status": status_target, "is_external": {"$ne": True}}).sort("updated_at", -1).limit(limit).to_list(limit)
         for d in docs:
             items.append(
                 DrilldownItem(

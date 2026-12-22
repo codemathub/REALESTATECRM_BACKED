@@ -798,6 +798,10 @@ async def close_enquiry_deal(
     owner_ask = payload.owner_ask if payload.owner_ask is not None else (float(prop.get("expected_amount", 0.0)) if prop else 0.0)
     final_price = payload.final_price if payload.final_price is not None else (payload.deal_amount if payload.deal_amount is not None else owner_ask)
     deal_amount = payload.deal_amount if payload.deal_amount is not None else final_price
+    pay_mode = payload.payment_mode or "token"
+    paid_token = float(final_price or 0.0) if pay_mode == "complete" else float(payload.token_amount or 0.0)
+    calc_balance = 0.0 if pay_mode == "complete" else max(0.0, float(final_price or 0.0) - paid_token)
+    calc_commission = float(payload.final_commission) if payload.final_commission is not None else round(float(final_price or 0.0) * 0.5, 2)
     exec_id = payload.responsible_executive_id or enquiry.get("claimed_by") or enquiry.get("responsible_employee_id") or str(current_user["_id"])
     exec_name = enquiry.get("claimed_by_name") or enquiry.get("responsible_employee_name") or current_user.get("full_name", "Staff Member")
 
@@ -829,9 +833,16 @@ async def close_enquiry_deal(
         "owner_ask": owner_ask,
         "customer_says": payload.customer_says,
         "final_price": final_price,
+        "payment_mode": pay_mode,
+        "moving_charges": float(payload.moving_charges or 0.0),
+        "doc_charges": float(payload.doc_charges or 0.0),
+        "final_commission": calc_commission,
+        "balance_left": payload.balance_left if payload.balance_left is not None else calc_balance,
+        "receipt_generated_at": ensure_utc(payload.receipt_generated_at) if payload.receipt_generated_at else None,
+        "receipt_shared_at": ensure_utc(payload.receipt_shared_at) if payload.receipt_shared_at else None,
         "broker_other_details": payload.broker_other_details,
         "deal_date": payload.deal_date or now,
-        "token_amount": payload.token_amount,
+        "token_amount": paid_token,
         "token_date": payload.token_date,
         "final_payment_amount": payload.final_payment_amount,
         "final_payment_date": payload.final_payment_date,

@@ -33,7 +33,7 @@ async def _notify_admin_15day_pending(db, prop_doc: dict):
     is_15 = prop_doc.get("policy_plan") == "15_days" or prop_doc.get("priority_status") == "top_priority"
     if not is_15:
         return
-    if prop_doc.get("status") in ("rented", "sold", "closed", "archived"):
+    if prop_doc.get("status") in ("rented", "sold", "closed", "archived", "unavailable"):
         return
     vc = prop_doc.get("verification_checklist") or {}
     missing = []
@@ -133,6 +133,8 @@ def property_doc_to_response(doc: dict) -> PropertyResponse:
         location=doc.get("location", ""),
         expected_amount=float(doc.get("expected_amount", 0.0)),
         currency=doc.get("currency", "INR"),
+        is_external=bool(doc.get("is_external", False)),
+        unavailable_reason=doc.get("unavailable_reason"),
         negotiable=bool(doc.get("negotiable", False)),
         security_deposit=float(doc["security_deposit"]) if doc.get("security_deposit") is not None else None,
         maintenance_mode=doc.get("maintenance_mode", "included"),
@@ -193,6 +195,7 @@ async def list_properties(
     tenant_type: Optional[str] = None,
     maintenance_mode: Optional[str] = None,
     include_archived: bool = Query(False, description="Whether to include archived properties"),
+    is_external: Optional[bool] = Query(None, description="Filter external vs internal properties"),
     sort_by: str = Query("newest", pattern="^(newest|oldest|price_asc|price_desc|recently_updated)$"),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
@@ -202,11 +205,19 @@ async def list_properties(
     db = get_database()
     query: dict = {}
 
-    # Handle status & archive filter (hide rented/sold/closed/archived from active pool by default)
+    if is_external is True:
+        query["is_external"] = True
+    elif is_external is False:
+        query["is_external"] = {"$ne": True}
+
+    # Handle status & archive filter (hide rented/sold/closed/archived/unavailable from active pool by default)
     if status:
-        query["status"] = status
+        if status in ("archived", "unavailable"):
+            query["status"] = {"$in": ["archived", "unavailable"]}
+        else:
+            query["status"] = status
     elif not include_archived:
-        query["status"] = {"$nin": ["archived", "rented", "sold", "closed"]}
+        query["status"] = {"$nin": ["archived", "unavailable", "rented", "sold", "closed"]}
 
     # Exact or category filters
     if transaction_type:
@@ -379,20 +390,21 @@ async def create_property(
         )
 
     now = datetime.now(timezone.utc)
-    owner_norm = normalize_phone(prop_in.owner_phone)
+    owner_norm = normalize_phone(prop_in.owner_phone or "") if prop_in.owner_phone else ""
     # Duplicate Property Guard: prevent same owner + society + config + price active duplicate
-    dup_prop = await db.properties.find_one({
-        "society_id": society["society_id"],
-        "owner_phone_normalized": owner_norm,
-        "property_type": prop_in.property_type,
-        "expected_amount": prop_in.expected_amount,
-        "status": {"$ne": "archived"},
-    })
-    if dup_prop:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Duplicate property already exists ({dup_prop['property_id']}) for this owner, society, configuration, and price.",
-        )
+    if owner_norm:
+        dup_prop = await db.properties.find_one({
+            "society_id": society["society_id"],
+            "owner_phone_normalized": owner_norm,
+            "property_type": prop_in.property_type,
+            "expected_amount": prop_in.expected_amount,
+            "status": {"$ne": "archived"},
+        })
+        if dup_prop:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Duplicate property already exists ({dup_prop['property_id']}) for this owner, society, configuration, and price.",
+            )
 
     max_retries = 10
 
@@ -875,6 +887,7 @@ async def get_property_timeline(
 @router.post("/{property_id}/archive", response_model=PropertyResponse)
 async def archive_property(
     property_id: str,
+    reason: Optional[str] = Query(None, description="Optional reason for marking property unavailable/archived"),
     current_user: dict = Depends(get_current_user),
 ):
     """PRD REQ-PROP-04: Archive property record. Retains history and remains searchable under archive filter."""
@@ -887,17 +900,19 @@ async def archive_property(
         )
 
     now = datetime.now(timezone.utc)
+    update_set = {
+        "status": "archived",
+        "archived_at": now,
+        "archived_by": str(current_user["_id"]),
+        "updated_at": now,
+        "updated_by": str(current_user["_id"]),
+    }
+    if reason and reason.strip():
+        update_set["unavailable_reason"] = reason.strip()
+
     await db.properties.update_one(
         {"property_id": property_id.upper()},
-        {
-            "$set": {
-                "status": "archived",
-                "archived_at": now,
-                "archived_by": str(current_user["_id"]),
-                "updated_at": now,
-                "updated_by": str(current_user["_id"]),
-            }
-        },
+        {"$set": update_set},
     )
 
     updated_doc = await db.properties.find_one({"property_id": property_id.upper()})
@@ -910,7 +925,7 @@ async def archive_property(
         actor_id=str(current_user["_id"]),
         actor_name=current_user.get("full_name", ""),
         actor_role=current_user.get("role", ""),
-        details={"previous_status": existing.get("status")},
+        details={"previous_status": existing.get("status"), "reason": reason.strip() if reason else None},
     )
 
     return property_doc_to_response(updated_doc)

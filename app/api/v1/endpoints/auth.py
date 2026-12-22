@@ -136,7 +136,7 @@ async def login(req: LoginRequest, request: Request):
     )
 
 
-@router.post("/refresh", response_model=TokenResponse, summary="Rotate refresh token with 7-day inactivity enforcement")
+@router.post("/refresh", response_model=TokenResponse, summary="Rotate refresh token")
 async def refresh_token(req: RefreshTokenRequest, request: Request):
     db = get_database()
     token_hash = hash_token(req.refresh_token)
@@ -147,21 +147,6 @@ async def refresh_token(req: RefreshTokenRequest, request: Request):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or revoked refresh session. Please login again.",
         )
-
-    # 7-day inactivity check
-    last_act = session.get("last_activity_at")
-    if last_act:
-        if last_act.tzinfo is None:
-            last_act = last_act.replace(tzinfo=timezone.utc)
-        if datetime.now(timezone.utc) - last_act > timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS):
-            await db.sessions.update_one(
-                {"_id": session["_id"]},
-                {"$set": {"status": "expired", "expired_reason": "7_day_inactivity"}}
-            )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Session has expired due to 7 days of inactivity. Please log in again.",
-            )
 
     user = await db.users.find_one({"_id": session["user_id"]})
     if not user or user.get("account_status") != "active":

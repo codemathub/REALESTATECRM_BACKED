@@ -97,6 +97,8 @@ class VisitResponse(BaseModel):
     remarks: Optional[str] = None
     reschedule_reason: Optional[str] = None
     cancellation_reason: Optional[str] = None
+    enquiry_status: Optional[str] = None
+    has_active_meeting: bool = False
     created_by: str
     created_at: datetime
     updated_at: datetime

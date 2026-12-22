@@ -66,6 +66,10 @@ async def visit_doc_to_response(db, doc: dict, strip_financials: bool = False) -
 
     # Inherit Customer Mobile visibility from Enquiry and Owner Mobile visibility from Inventory (or Visit for External)
     enq_doc = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]}) if doc.get("enquiry_id") else None
+    active_or_won_mtg = await db.meetings.find_one({
+        "enquiry_id": doc.get("enquiry_id"),
+        "status": {"$in": ["scheduled", "confirmed", "rescheduled", "meeting_followup", "deal_closed"]},
+    }, {"_id": 1}) if doc.get("enquiry_id") else None
     is_ext = doc.get("property_id") == "OTHER"
     prop_doc = (await db.properties.find_one({"property_id": doc["property_id"]})) if (not is_ext and doc.get("property_id")) else None
 
@@ -121,6 +125,8 @@ async def visit_doc_to_response(db, doc: dict, strip_financials: bool = False) -
         remarks=doc.get("remarks"),
         reschedule_reason=doc.get("reschedule_reason"),
         cancellation_reason=doc.get("cancellation_reason"),
+        enquiry_status=(enq_doc or {}).get("status"),
+        has_active_meeting=bool(active_or_won_mtg),
         created_by=str(doc.get("created_by", "")),
         created_at=ensure_utc(doc.get("created_at")) or datetime.now(timezone.utc),
         updated_at=ensure_utc(doc.get("updated_at")) or datetime.now(timezone.utc),
@@ -146,6 +152,19 @@ async def create_visit(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Enquiry '{payload.enquiry_id}' not found.",
+        )
+
+    # 1b. Always block visit scheduling for enquiries in Closing/Closed/Aborted or with a successful meeting
+    if enquiry.get("status") in ("deal_closed", "closing", "closing_initiated", "fulfilled", "aborted"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A deal is already in Closing or Closed for this enquiry. Scheduling is locked unless the deal is aborted.",
+        )
+    enq_deal_or_win = await db.deals.find_one({"enquiry_id": enquiry["enquiry_id"], "deal_stage": {"$in": ["closing", "closed"]}}) or await db.meetings.find_one({"enquiry_id": enquiry["enquiry_id"], "status": "deal_closed"})
+    if enq_deal_or_win:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This enquiry already has a successful meeting or closing deal. Scheduling is locked unless aborted.",
         )
 
     # 2. Verify Property (or allow OTHER external property)
@@ -406,6 +425,13 @@ async def list_visits(
         query["scheduled_at"] = {"$gte": t_end}
     elif tab == "completed":
         query["status"] = "completed"
+        closed_enqs = await db.enquiries.find(
+            {"status": {"$in": ["deal_closed", "fulfilled", "aborted", "cancelled"]}},
+            {"enquiry_id": 1},
+        ).to_list(length=1000)
+        closed_eids = [e["enquiry_id"] for e in closed_enqs if e.get("enquiry_id")]
+        if closed_eids:
+            query["enquiry_id"] = {"$nin": closed_eids}
     elif tab == "history":
         pass
 
@@ -485,7 +511,7 @@ async def list_visits(
         query["$and"] = and_clauses
 
     total = await db.visits.count_documents(query)
-    docs = await db.visits.find(query).sort("scheduled_at", 1).skip(skip).limit(limit).to_list(length=limit)
+    docs = await db.visits.find(query).sort([("scheduled_at", -1), ("created_at", -1)]).skip(skip).limit(limit).to_list(length=limit)
 
     is_field = user_role == "field_executive"
     items = [await visit_doc_to_response(db, d, strip_financials=is_field) for d in docs]

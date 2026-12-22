@@ -52,11 +52,11 @@ async def list_master_data(
     ]
 
 
-@router.post("", response_model=MasterDataOptionResponse, status_code=status.HTTP_201_CREATED, summary="Add dropdown option (Admin/Super Admin only)")
+@router.post("", response_model=MasterDataOptionResponse, status_code=status.HTTP_201_CREATED, summary="Add dropdown option")
 async def create_master_data_option(
     req: MasterDataOptionCreate,
     request: Request,
-    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     db = get_database()
     cat = req.category.strip().lower()

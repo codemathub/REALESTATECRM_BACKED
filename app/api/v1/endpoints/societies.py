@@ -62,11 +62,11 @@ async def list_societies(
     return results
 
 
-@router.post("", response_model=SocietyResponse, status_code=status.HTTP_201_CREATED, summary="Add society (Admin/Super Admin only)")
+@router.post("", response_model=SocietyResponse, status_code=status.HTTP_201_CREATED, summary="Add society")
 async def create_society(
     req: SocietyCreate,
     request: Request,
-    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+    current_user: dict = Depends(require_roles(["super_admin", "admin", "executive"])),
 ):
     db = get_database()
     norm_name = req.name.strip().lower()

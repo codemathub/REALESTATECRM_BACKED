@@ -42,6 +42,13 @@ def serialize_deal(doc: Dict[str, Any]) -> DealResponse:
         owner_ask=doc.get("owner_ask"),
         customer_says=doc.get("customer_says"),
         final_price=doc.get("final_price"),
+        payment_mode=doc.get("payment_mode", "token"),
+        moving_charges=doc.get("moving_charges"),
+        doc_charges=doc.get("doc_charges"),
+        final_commission=doc.get("final_commission"),
+        balance_left=doc.get("balance_left"),
+        receipt_generated_at=ensure_utc(doc["receipt_generated_at"]) if doc.get("receipt_generated_at") else None,
+        receipt_shared_at=ensure_utc(doc["receipt_shared_at"]) if doc.get("receipt_shared_at") else None,
         broker_other_details=doc.get("broker_other_details"),
         deal_date=ensure_utc(doc.get("deal_date")) or ensure_utc(doc["created_at"]),
         token_amount=doc.get("token_amount"),
@@ -52,10 +59,13 @@ def serialize_deal(doc: Dict[str, Any]) -> DealResponse:
         doc_checklist=doc.get("doc_checklist") or {
             "aadhaar_first_party": False,
             "aadhaar_second_party": False,
-            "pan_or_id": False,
+            "passport_photo_owner": False,
+            "passport_photo_client": False,
             "rent_agreement_signed": False,
             "police_verification": False,
-            "society_noc_move_in": False,
+            "pan_first_party": False,
+            "pan_second_party": False,
+            "family_photo_client": False,
         },
         first_party_name=doc.get("first_party_name"),
         first_party_phone=doc.get("first_party_phone"),
@@ -64,6 +74,7 @@ def serialize_deal(doc: Dict[str, Any]) -> DealResponse:
         tenure_months=doc.get("tenure_months"),
         lock_in_months=doc.get("lock_in_months"),
         agreement_start_date=ensure_utc(doc["agreement_start_date"]) if doc.get("agreement_start_date") else None,
+        agreement_details=doc.get("agreement_details"),
         void_reason=doc.get("void_reason"),
         void_type=doc.get("void_type"),
         abort_request_status=doc.get("abort_request_status"),
@@ -150,6 +161,12 @@ async def update_deal_checklist(
         update_fields["doc_checklist"] = payload.doc_checklist.model_dump()
 
     for field in [
+        "final_price",
+        "payment_mode",
+        "moving_charges",
+        "doc_charges",
+        "final_commission",
+        "balance_left",
         "token_amount",
         "final_payment_amount",
         "first_party_name",
@@ -158,13 +175,17 @@ async def update_deal_checklist(
         "second_party_phone",
         "tenure_months",
         "lock_in_months",
+        "agreement_details",
         "final_remarks",
     ]:
         val = getattr(payload, field)
         if val is not None:
             update_fields[field] = val
 
-    for dt_field in ["token_date", "final_payment_date", "agreement_start_date"]:
+    if "final_price" in update_fields:
+        update_fields["deal_amount"] = update_fields["final_price"]
+
+    for dt_field in ["token_date", "final_payment_date", "agreement_start_date", "receipt_generated_at", "receipt_shared_at"]:
         val = getattr(payload, dt_field)
         if val is not None:
             update_fields[dt_field] = ensure_utc(val)
@@ -208,14 +229,28 @@ async def finalize_deal(
     if deal.get("deal_stage") in ("aborted", "voided"):
         raise HTTPException(status_code=400, detail=f"This deal is already {deal.get('deal_stage')}.")
 
-    # Guard 5: Strictly block moving to Closed Deal unless 100% of required docs are uploaded/verified
+    # Guard 5a: Require full Final Price payment before finalizing to Closed Deal
+    fp_val = float(deal.get("final_price") if deal.get("final_price") is not None else deal.get("deal_amount") or 0.0)
+    tok_val = float(deal.get("token_amount") or 0.0)
+    rem_paid_val = float(deal.get("final_payment_amount") or 0.0)
+    total_paid_val = fp_val if deal.get("payment_mode") == "complete" else (tok_val + rem_paid_val)
+    computed_balance = max(0.0, fp_val - total_paid_val)
+    if fp_val > 0 and computed_balance > 0.01:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Remaining balance of ₹{computed_balance:,.0f} must be collected before closing this deal.",
+        )
+
+    # Guard 5b: Strictly block moving to Closed Deal unless 100% of compulsory docs are verified
+    # Compulsory: Aadhaar (1st & 2nd party), Passport Photos (Owner & Client), Rent/Sale Agreement, Police Verification
+    # Optional: PAN Cards (Owner & Client), Family Photo (Client)
     req_docs = [
         "aadhaar_first_party",
         "aadhaar_second_party",
-        "pan_or_id",
+        "passport_photo_owner",
+        "passport_photo_client",
         "rent_agreement_signed",
         "police_verification",
-        "society_noc_move_in",
     ]
     doc_check = deal.get("doc_checklist") or {}
     missing_docs = [k for k in req_docs if not doc_check.get(k)]
@@ -224,6 +259,18 @@ async def finalize_deal(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"All 6 required documents must be uploaded/verified before closing this deal. Missing: {', '.join(missing_docs)}",
         )
+
+    # Guard 6: For External properties, require valid Owner Name & Owner Mobile before closing & moving to Internal Rent Out
+    if deal.get("property_id") and deal["property_id"] != "OTHER":
+        linked_prop = await db.properties.find_one({"property_id": deal["property_id"]})
+        if linked_prop and linked_prop.get("is_external"):
+            o_name = str(linked_prop.get("owner_name") or "").strip()
+            o_phone = str(linked_prop.get("owner_phone") or "").strip()
+            if len(o_name) < 2 or len("".join(c for c in o_phone if c.isdigit())) < 10:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Please enter the Owner Name and Owner Mobile Number for this external property before closing the deal.",
+                )
 
     now = datetime.now(timezone.utc)
     actor_id = str(current_user["_id"])
@@ -269,6 +316,7 @@ async def finalize_deal(
                 {
                     "$set": {
                         "status": prop_target_status,
+                        "is_external": False,
                         "closed_deal_at": now,
                         "closed_enquiry_id": deal["enquiry_id"],
                         "updated_at": now,
@@ -293,6 +341,7 @@ async def finalize_deal(
     else:
         updated = await _apply_finalize(session=None)
 
+    final_price_val = deal.get("final_price") if deal.get("final_price") is not None else deal.get("deal_amount", 0)
     await log_activity(
         db=db,
         event_type="deal.closed",
@@ -301,7 +350,19 @@ async def finalize_deal(
         actor_id=actor_id,
         actor_name=actor_name,
         actor_role=actor_role,
-        details={"deal_id": deal["deal_id"], "enquiry_id": deal["enquiry_id"], "property_id": deal["property_id"]},
+        details={
+            "deal_id": deal["deal_id"],
+            "enquiry_id": deal["enquiry_id"],
+            "property_id": deal["property_id"],
+            "final_price": final_price_val,
+            "payment_mode": deal.get("payment_mode", "token"),
+            "token_amount": deal.get("token_amount"),
+            "balance_left": deal.get("balance_left"),
+            "moving_charges": deal.get("moving_charges"),
+            "doc_charges": deal.get("doc_charges"),
+            "final_commission": deal.get("final_commission"),
+            "message": f"Deal {deal['deal_id']} closed at Final Price ₹{float(final_price_val or 0):,.0f}",
+        },
     )
     await log_activity(
         db=db,
@@ -311,7 +372,12 @@ async def finalize_deal(
         actor_id=actor_id,
         actor_name=actor_name,
         actor_role=actor_role,
-        details={"deal_id": deal["deal_id"], "property_id": deal["property_id"], "message": f"Deal {deal['deal_id']} finalized and moved to Closed Deals"},
+        details={
+            "deal_id": deal["deal_id"],
+            "property_id": deal["property_id"],
+            "final_price": final_price_val,
+            "message": f"Deal {deal['deal_id']} finalized at ₹{float(final_price_val or 0):,.0f} and moved to Closed Deals",
+        },
     )
     if deal.get("property_id") and deal["property_id"] != "OTHER":
         await log_activity(
@@ -322,7 +388,12 @@ async def finalize_deal(
             actor_id=actor_id,
             actor_name=actor_name,
             actor_role=actor_role,
-            details={"deal_id": deal["deal_id"], "enquiry_id": deal["enquiry_id"], "message": f"Deal {deal['deal_id']} finalized (documentation complete)"},
+            details={
+                "deal_id": deal["deal_id"],
+                "enquiry_id": deal["enquiry_id"],
+                "final_price": final_price_val,
+                "message": f"Deal {deal['deal_id']} finalized at ₹{float(final_price_val or 0):,.0f} (documentation complete)",
+            },
         )
 
     await broadcast_notification(
@@ -414,6 +485,7 @@ async def void_deal_tenure(
             {
                 "$set": {
                     "status": "available",
+                    "is_external": False,
                     "closed_deal_at": None,
                     "closed_enquiry_id": None,
                     "updated_at": now,
