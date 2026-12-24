@@ -75,6 +75,17 @@ async def login(req: LoginRequest, request: Request):
             detail="Only Super Admins can access the Web Admin Portal. Please use the mobile app.",
         )
 
+    eff_app_context = "trial" if (
+        (settings.APP_MODE or "final").strip().lower() == "trial"
+        or (req.app_context or "final").strip().lower() == "trial"
+    ) else "final"
+
+    if eff_app_context == "trial" and user.get("role") not in ("admin", "super_admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Admin or Super Admin accounts can access the Trial app.",
+        )
+
     # Create tracked device session (PRD Section 3.5)
     refresh_token = create_refresh_token()
     refresh_token_hash = hash_token(refresh_token)
@@ -84,6 +95,7 @@ async def login(req: LoginRequest, request: Request):
         "device_id": req.device_id,
         "platform": req.platform,
         "device_name": req.device_name,
+        "app_context": eff_app_context,
         "refresh_token_hash": refresh_token_hash,
         "push_token": None,
         "ip_address": request.client.host if request.client else None,
@@ -106,7 +118,8 @@ async def login(req: LoginRequest, request: Request):
     access_token = create_access_token(
         user_id=str(user["_id"]),
         role=user["role"],
-        session_id=session_id
+        session_id=session_id,
+        app_context=eff_app_context,
     )
 
     await log_audit_event(
@@ -172,7 +185,8 @@ async def refresh_token(req: RefreshTokenRequest, request: Request):
     new_access_token = create_access_token(
         user_id=str(user["_id"]),
         role=user["role"],
-        session_id=str(session["_id"])
+        session_id=str(session["_id"]),
+        app_context=session.get("app_context", "final"),
     )
 
     return TokenResponse(

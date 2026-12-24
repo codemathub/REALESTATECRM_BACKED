@@ -1,4 +1,5 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from backend.app.core.deps import require_trial_blocked
 from backend.app.api.v1.endpoints import (
     health,
     auth,
@@ -36,12 +37,12 @@ api_v1_router.include_router(visits.router, prefix="/visits", tags=["visits"])
 api_v1_router.include_router(followups.router, prefix="/followups", tags=["followups"])
 api_v1_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 api_v1_router.include_router(notifications.router, prefix="/notifications", tags=["notifications"])
-api_v1_router.include_router(audit.router)
+api_v1_router.include_router(audit.router, dependencies=[Depends(require_trial_blocked("Activity History & Logs"))])
 api_v1_router.include_router(archives.router, prefix="/archives", tags=["archives"])
 api_v1_router.include_router(reports.router, prefix="/reports", tags=["reports"])
 api_v1_router.include_router(excel.router, prefix="/excel", tags=["excel"])
 api_v1_router.include_router(whatsapp.router, prefix="/whatsapp", tags=["whatsapp"])
-api_v1_router.include_router(meetings.router, prefix="/meetings", tags=["meetings"])
-api_v1_router.include_router(deals.router, prefix="/deals", tags=["deals"])
+api_v1_router.include_router(meetings.router, prefix="/meetings", tags=["meetings"], dependencies=[Depends(require_trial_blocked("Meetings"))])
+api_v1_router.include_router(deals.router, prefix="/deals", tags=["deals"], dependencies=[Depends(require_trial_blocked("Deal Closing Pipeline"))])
 
 

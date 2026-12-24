@@ -5,7 +5,7 @@ from typing import Optional
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from backend.app.core.deps import get_current_user, require_roles
+from backend.app.core.deps import get_current_user, require_roles, require_trial_blocked
 from backend.app.core.database import get_database
 from backend.app.core.datetime_utils import ensure_utc
 from backend.app.schemas.enquiry import (
@@ -494,20 +494,21 @@ async def claim_enquiry(
 
     now = datetime.now(timezone.utc)
     claimer_name = current_user.get("full_name", "")
+    claim_update: dict = {
+        "claimed_by": user_id_str,
+        "claimed_by_name": claimer_name,
+        "claimed_at": now,
+        "responsible_employee_id": user_id_str,
+        "responsible_employee_name": claimer_name,
+        "is_locked": True,
+        "updated_at": now,
+        "updated_by": user_id_str,
+    }
+    if str(doc.get("status") or "new").lower() == "new":
+        claim_update["status"] = "contacted"
     await db.enquiries.update_one(
         {"enquiry_id": doc["enquiry_id"]},
-        {
-            "$set": {
-                "claimed_by": user_id_str,
-                "claimed_by_name": claimer_name,
-                "claimed_at": now,
-                "responsible_employee_id": user_id_str,
-                "responsible_employee_name": claimer_name,
-                "is_locked": True,
-                "updated_at": now,
-                "updated_by": user_id_str,
-            }
-        },
+        {"$set": claim_update},
     )
     updated = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]})
 
@@ -738,7 +739,7 @@ async def change_enquiry_status(
     return enquiry_doc_to_response(updated)
 
 
-@router.post("/{enquiry_id}/close-deal", response_model=DealResponse)
+@router.post("/{enquiry_id}/close-deal", response_model=DealResponse, dependencies=[Depends(require_trial_blocked("Deal Closing"))])
 async def close_enquiry_deal(
     enquiry_id: str,
     payload: DealCloseRequest,
@@ -1089,7 +1090,7 @@ async def restore_enquiry(
     return enquiry_doc_to_response(updated)
 
 
-@router.get("/{enquiry_id}/timeline")
+@router.get("/{enquiry_id}/timeline", dependencies=[Depends(require_trial_blocked("Activity History"))])
 async def get_enquiry_timeline(
     enquiry_id: str,
     current_user: dict = Depends(get_current_user),

@@ -88,6 +88,26 @@ def require_roles(allowed_roles: List[str]):
     return role_checker
 
 
+def is_trial_context(session: dict | None = None) -> bool:
+    if (settings.APP_MODE or "final").strip().lower() == "trial":
+        return True
+    if session and (session.get("app_context") or "final").strip().lower() == "trial":
+        return True
+    return False
+
+
+def require_trial_blocked(feature_name: str):
+    """Blocks restricted endpoints in Trial mode or for Trial-issued sessions."""
+    async def feature_checker(data: dict = Depends(get_current_user_and_session)) -> dict:
+        if is_trial_context(data.get("session")):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"'{feature_name}' is not available in the Trial app.",
+            )
+        return data["user"]
+    return feature_checker
+
+
 require_admin = require_roles(["admin", "super_admin"])
 require_super_admin = require_roles(["super_admin"])
 

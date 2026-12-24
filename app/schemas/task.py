@@ -4,9 +4,9 @@ from pydantic import BaseModel, Field
 
 
 class TaskCreate(BaseModel):
-    title: str = Field(..., min_length=3, max_length=200, description="Task headline or assignment title")
+    title: str = Field(..., min_length=1, max_length=200, description="Task headline or assignment title")
     task_type: str = Field(default="lead_assignment", description="Operational task category")
-    assigned_to: str = Field(..., description="Target employee user ID or email")
+    assigned_to: Optional[str] = Field(None, description="Target employee user ID or email (optional in Trial)")
     priority: Literal["low", "medium", "high", "urgent"] = Field(default="medium")
     target_client_name: Optional[str] = Field(None, description="Client name if lead assignment")
     target_client_phone: Optional[str] = Field(None, description="Client phone number")
@@ -27,6 +27,7 @@ class TaskAcknowledge(BaseModel):
 class TaskComplete(BaseModel):
     completion_remarks: Optional[str] = Field(None, max_length=1000)
     remarks: Optional[str] = Field(None, max_length=1000)
+    proof_image_url: Optional[str] = Field(None, max_length=500000)
 
     def get_remarks(self) -> Optional[str]:
         return self.completion_remarks or self.remarks
@@ -60,6 +61,7 @@ class TaskResponse(BaseModel):
     acknowledged_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
     completion_remarks: Optional[str] = None
+    proof_image_url: Optional[str] = None
     cancellation_reason: Optional[str] = None
     created_at: datetime
     updated_at: datetime

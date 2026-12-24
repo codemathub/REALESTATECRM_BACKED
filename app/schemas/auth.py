@@ -9,6 +9,7 @@ class LoginRequest(BaseModel):
     device_id: str = Field(default="default-device")
     platform: str = Field(default="web", description="web, android, ios")
     device_name: Optional[str] = Field(default="Web Browser")
+    app_context: Optional[str] = Field(default="final", description="final or trial")
 
 
 class UserResponse(BaseModel):

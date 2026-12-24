@@ -27,13 +27,14 @@ def generate_secure_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def create_access_token(user_id: str, role: str, session_id: str) -> str:
+def create_access_token(user_id: str, role: str, session_id: str, app_context: str = "final") -> str:
     expires_delta = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     expire = datetime.now(timezone.utc) + expires_delta
     payload = {
         "sub": user_id,
         "role": role,
         "session_id": session_id,
+        "app_context": app_context,
         "exp": expire,
         "iat": datetime.now(timezone.utc),
         "type": "access",

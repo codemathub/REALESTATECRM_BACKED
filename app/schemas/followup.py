@@ -7,7 +7,7 @@ class FollowUpCreate(BaseModel):
     entity_type: Literal["enquiry", "property"] = "enquiry"
     enquiry_id: Optional[str] = Field(None, description="Target Enquiry ID (e.g. ENQ00001)")
     property_id: Optional[str] = Field(None, description="Target Property ID (e.g. PROP00001)")
-    scheduled_at: datetime = Field(..., description="Scheduled follow-up date and time")
+    scheduled_at: Optional[datetime] = Field(None, description="Optional scheduled follow-up date and time")
     responsible_employee: Optional[str] = Field(None, description="Employee user ID responsible (defaults to current user)")
     notes: str = Field(..., min_length=2, max_length=1000, description="Follow-up agenda or call objective")
 
@@ -29,6 +29,13 @@ class FollowUpCancel(BaseModel):
     reason: str = Field(..., min_length=3, max_length=500, description="Reason for cancellation")
 
 
+class FollowUpUpdate(BaseModel):
+    notes: Optional[str] = Field(None, min_length=2, max_length=2000, description="Updated follow-up notes")
+    scheduled_at: Optional[datetime] = Field(None, description="Updated scheduled date/time")
+    remarks: Optional[str] = Field(None, max_length=1000, description="Updated remarks")
+    outcome: Optional[str] = Field(None, max_length=200, description="Updated outcome")
+
+
 class FollowUpResponse(BaseModel):
     id: str
     followup_id: str
@@ -40,7 +47,7 @@ class FollowUpResponse(BaseModel):
     enquiry_requirement: Optional[str] = None
     property_id: Optional[str] = None
     property_label: Optional[str] = None
-    scheduled_at: datetime
+    scheduled_at: Optional[datetime] = None
     responsible_employee: str
     responsible_name: Optional[str] = None
     notes: str

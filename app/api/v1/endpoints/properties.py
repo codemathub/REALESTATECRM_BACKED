@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pymongo.errors import DuplicateKeyError
 
-from backend.app.core.deps import get_current_user, require_roles
+from backend.app.core.deps import get_current_user, get_current_user_and_session, require_roles, require_trial_blocked, is_trial_context
 from backend.app.core.database import get_database
 from backend.app.core.datetime_utils import ensure_utc
 from backend.app.schemas.property import (
@@ -371,12 +371,18 @@ async def manage_policy_task(
 async def create_property(
     prop_in: PropertyCreate,
     current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+    auth_data: dict = Depends(get_current_user_and_session),
 ):
     """
     Create property with server-generated unique Property ID.
     Only Super Admin and Admin can add properties (Executives & Field Sales are read-only).
     """
     db = get_database()
+    if getattr(prop_in, "is_external", False) and is_trial_context(auth_data.get("session")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="External properties are not available in the Trial app.",
+        )
 
     # Look up society to ensure validity and cache society_name
     soc_query = {"society_id": prop_in.society_id}
@@ -736,7 +742,7 @@ async def verify_property(
     return property_doc_to_response(updated_doc)
 
 
-@router.get("/{property_id}/timeline", summary="Complete chronological activity log for a property")
+@router.get("/{property_id}/timeline", summary="Complete chronological activity log for a property", dependencies=[Depends(require_trial_blocked("Activity History"))])
 async def get_property_timeline(
     property_id: str,
     current_user: dict = Depends(get_current_user),

@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     )
 
     ENVIRONMENT: str = "development"
+    APP_MODE: str = "final"  # "final" or "trial"
     PORT: int = 8000
     HOST: str = "0.0.0.0"
     API_V1_PREFIX: str = "/api/v1"

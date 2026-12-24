@@ -5,6 +5,7 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pymongo import ReturnDocument
 
+from backend.app.core.config import settings
 from backend.app.core.deps import get_current_user, require_roles
 from backend.app.core.database import get_database
 from backend.app.schemas.task import (
@@ -78,6 +79,7 @@ async def task_doc_to_response(db, doc: dict) -> TaskResponse:
         acknowledged_at=doc.get("acknowledged_at"),
         completed_at=doc.get("completed_at"),
         completion_remarks=doc.get("completion_remarks"),
+        proof_image_url=doc.get("proof_image_url"),
         cancellation_reason=doc.get("cancellation_reason"),
         created_at=doc.get("created_at") or datetime.now(timezone.utc),
         updated_at=doc.get("updated_at") or doc.get("created_at") or datetime.now(timezone.utc),
@@ -96,20 +98,23 @@ async def create_task(
     now = datetime.now(timezone.utc)
     user_id_str = str(current_user["_id"])
 
-    # Resolve target assignee user
-    assignee_query = {
-        "$or": [
-            {"email": payload.assigned_to.strip().lower()},
-            {"_id": ObjectId(payload.assigned_to) if ObjectId.is_valid(payload.assigned_to) else None},
-        ]
-    }
-    target_emp = await db.users.find_one(assignee_query)
-    if not target_emp:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Target executive '{payload.assigned_to}' not found.",
-        )
+    # Resolve target assignee user (defaults to creator when omitted, e.g. Trial mode)
+    target_emp = None
+    if payload.assigned_to and payload.assigned_to.strip():
+        assignee_query = {
+            "$or": [
+                {"email": payload.assigned_to.strip().lower()},
+                {"_id": ObjectId(payload.assigned_to) if ObjectId.is_valid(payload.assigned_to) else None},
+            ]
+        }
+        target_emp = await db.users.find_one(assignee_query)
+        if not target_emp:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Target executive '{payload.assigned_to}' not found.",
+            )
 
+    assignee_id = str(target_emp["_id"]) if target_emp else user_id_str
     task_id = await generate_task_id(db)
     due_datetime = payload.due_at or (now + timedelta(minutes=payload.sla_minutes))
 
@@ -117,7 +122,7 @@ async def create_task(
         "task_id": task_id,
         "title": payload.title,
         "task_type": payload.task_type,
-        "assigned_to": str(target_emp["_id"]),
+        "assigned_to": assignee_id,
         "assigned_by": user_id_str,
         "priority": payload.priority,
         "status": "pending",
@@ -139,15 +144,16 @@ async def create_task(
     doc["_id"] = result.inserted_id
 
     # Create in-app alert & push notification
-    await create_in_app_notification(
-        db=db,
-        user_id=str(target_emp["_id"]),
-        title=f"New Task: {payload.title}",
-        body=f"Assigned by {current_user.get('full_name', 'Admin')}. Please review and mark done when completed.",
-        notification_type="task_assigned",
-        entity_type="task",
-        entity_id=task_id,
-    )
+    if target_emp and str(target_emp["_id"]) != user_id_str:
+        await create_in_app_notification(
+            db=db,
+            user_id=assignee_id,
+            title=f"New Task: {payload.title}",
+            body=f"Assigned by {current_user.get('full_name', 'Admin')}. Please review and mark done when completed.",
+            notification_type="task_assigned",
+            entity_type="task",
+            entity_id=task_id,
+        )
 
     # Activity log
     await db.activity_events.insert_one({
@@ -156,7 +162,7 @@ async def create_task(
         "entity_id": task_id,
         "actor_id": user_id_str,
         "actor_role": current_user.get("role", "admin"),
-        "details": {"title": payload.title, "assigned_to": str(target_emp["_id"])},
+        "details": {"title": payload.title, "assigned_to": assignee_id},
         "created_at": now,
     })
 
@@ -249,13 +255,13 @@ async def acknowledge_task(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
 
-    if str(doc.get("assigned_to") or "") != user_id_str:
+    if settings.APP_MODE != "trial" and str(doc.get("assigned_to") or "") != user_id_str and (current_user.get("role") or "").lower() not in ("super_admin", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the assigned person can accept or reply to this task.")
-    if doc.get("status") in ("acknowledged", "completed"):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This task has already been {doc.get('status')}.")
+    if doc.get("status") in ("acknowledged", "in_progress", "completed"):
+        return await task_doc_to_response(db, doc)
 
     update_fields = {
-        "status": "acknowledged",
+        "status": "in_progress",
         "acknowledged_at": now,
         "updated_at": now,
     }
@@ -306,21 +312,23 @@ async def complete_task(
     doc = await get_task_doc(db, task_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
-    if str(doc.get("assigned_to") or "") != user_id_str:
+    if settings.APP_MODE != "trial" and str(doc.get("assigned_to") or "") != user_id_str and (current_user.get("role") or "").lower() not in ("super_admin", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the staff member assigned to this task can mark it as completed.")
     if doc.get("status") == "completed":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This task has already been completed.")
 
+    complete_set = {
+        "status": "completed",
+        "completed_at": now,
+        "completion_remarks": payload.get_remarks(),
+        "updated_at": now,
+    }
+    if payload.proof_image_url:
+        complete_set["proof_image_url"] = payload.proof_image_url
+
     updated = await db.tasks.find_one_and_update(
         {"_id": doc["_id"]},
-        {
-            "$set": {
-                "status": "completed",
-                "completed_at": now,
-                "completion_remarks": payload.get_remarks(),
-                "updated_at": now,
-            }
-        },
+        {"$set": complete_set},
         return_document=ReturnDocument.AFTER,
     )
 

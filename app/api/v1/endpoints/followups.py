@@ -14,6 +14,7 @@ from backend.app.schemas.followup import (
     FollowUpComplete,
     FollowUpReschedule,
     FollowUpCancel,
+    FollowUpUpdate,
     FollowUpResponse,
     FollowUpsListResponse,
     CalendarAgendaItem,
@@ -108,21 +109,7 @@ async def create_followup(
         if not prop:
             raise HTTPException(status_code=404, detail=f"Property '{payload.property_id}' not found.")
         prop_label = prop.get("display_prop_id") or f"{prop.get('society_name', '')} ({prop['property_id']})"
-        sched_utc = ensure_utc(payload.scheduled_at)
-        if sched_utc:
-            dup_fu = await db.followups.find_one({
-                "property_id": prop["property_id"],
-                "status": "scheduled",
-                "scheduled_at": {
-                    "$gte": sched_utc - timedelta(minutes=15),
-                    "$lte": sched_utc + timedelta(minutes=15),
-                },
-            })
-            if dup_fu:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="A follow-up is already scheduled for this property around this time. Please refresh to see the latest follow-ups.",
-                )
+        sched_at = payload.scheduled_at or now
         doc = {
             "followup_id": followup_id,
             "entity_type": "property",
@@ -133,7 +120,7 @@ async def create_followup(
             "customer_phone": prop.get("owner_phone", ""),
             "enquiry_id": None,
             "enquiry_requirement": prop.get("property_type"),
-            "scheduled_at": payload.scheduled_at,
+            "scheduled_at": sched_at,
             "responsible_employee": responsible,
             "notes": payload.notes,
             "status": "scheduled",
@@ -150,7 +137,7 @@ async def create_followup(
             "actor_id": user_id_str,
             "actor_name": current_user.get("full_name", ""),
             "actor_role": current_user.get("role", "executive"),
-            "details": {"followup_id": followup_id, "notes": payload.notes, "scheduled_at": payload.scheduled_at.isoformat()},
+            "details": {"followup_id": followup_id, "notes": payload.notes, "scheduled_at": sched_at.isoformat()},
             "created_at": now,
         })
         return await followup_doc_to_response(db, doc)
@@ -164,22 +151,7 @@ async def create_followup(
             detail=f"Enquiry '{payload.enquiry_id}' not found.",
         )
 
-    sched_utc = ensure_utc(payload.scheduled_at)
-    if sched_utc:
-        dup_fu = await db.followups.find_one({
-            "enquiry_id": enquiry["enquiry_id"],
-            "status": "scheduled",
-            "scheduled_at": {
-                "$gte": sched_utc - timedelta(minutes=15),
-                "$lte": sched_utc + timedelta(minutes=15),
-            },
-        })
-        if dup_fu:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="A follow-up is already scheduled for this customer around this time. Please refresh to see the latest follow-ups.",
-            )
-
+    sched_at = payload.scheduled_at or now
     doc = {
         "followup_id": followup_id,
         "entity_type": "enquiry",
@@ -190,7 +162,7 @@ async def create_followup(
         "enquiry_requirement": enquiry.get("looking_for"),
         "property_id": None,
         "property_label": None,
-        "scheduled_at": payload.scheduled_at,
+        "scheduled_at": sched_at,
         "responsible_employee": responsible,
         "notes": payload.notes,
         "status": "scheduled",
@@ -520,6 +492,68 @@ async def complete_followup(
     return await followup_doc_to_response(db, updated_doc)
 
 
+@router.patch("/{followup_id}", response_model=FollowUpResponse, summary="Edit follow-up notes, date/time, remarks or outcome")
+async def update_followup(
+    followup_id: str,
+    payload: FollowUpUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    """Edit follow-up details in both Final and Trial apps."""
+    db = get_database()
+    if (current_user.get("role") or "").lower() == "field_executive":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Field Executives cannot edit follow-ups.",
+        )
+
+    doc = await get_followup_doc(db, followup_id)
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Follow-up '{followup_id}' not found.",
+        )
+    await _assert_followup_access(db, doc, current_user)
+
+    now = datetime.now(timezone.utc)
+    update_fields: dict = {"updated_at": now, "updated_by": str(current_user["_id"])}
+    if payload.notes is not None:
+        clean_notes = payload.notes.strip()
+        if len(clean_notes) < 2:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notes must be at least 2 characters.")
+        update_fields["notes"] = clean_notes
+    if payload.scheduled_at is not None:
+        update_fields["scheduled_at"] = ensure_utc(payload.scheduled_at)
+    if payload.remarks is not None:
+        update_fields["remarks"] = payload.remarks.strip()
+    if payload.outcome is not None:
+        update_fields["outcome"] = payload.outcome.strip()
+
+    updated_doc = await db.followups.find_one_and_update(
+        {"_id": doc["_id"]},
+        {"$set": update_fields},
+        return_document=ReturnDocument.AFTER,
+    )
+
+    target_entity_type = "property" if doc.get("entity_type") == "property" else "enquiry"
+    target_entity_id = doc.get("property_id") if target_entity_type == "property" else doc.get("enquiry_id")
+    author_name = current_user.get("full_name") or current_user.get("email") or "User"
+    await db.activity_events.insert_one({
+        "event_type": "followup.updated",
+        "entity_type": target_entity_type,
+        "entity_id": target_entity_id or doc["followup_id"],
+        "actor_id": str(current_user["_id"]),
+        "actor_name": author_name,
+        "actor_role": current_user.get("role", "executive"),
+        "details": {
+            "followup_id": doc["followup_id"],
+            "updated_fields": [k for k in update_fields.keys() if k not in ("updated_at", "updated_by")],
+            "message": f"Follow-up edited by {author_name}",
+        },
+        "created_at": now,
+    })
+    return await followup_doc_to_response(db, updated_doc)
+
+
 @router.post("/{followup_id}/reschedule", response_model=FollowUpResponse)
 async def reschedule_followup(
     followup_id: str,
@@ -575,6 +609,68 @@ async def reschedule_followup(
         "created_at": now,
     })
 
+    return await followup_doc_to_response(db, updated_doc)
+
+
+@router.patch("/{followup_id}", response_model=FollowUpResponse, summary="Edit follow-up notes, date/time, remarks or outcome")
+async def update_followup(
+    followup_id: str,
+    payload: FollowUpUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    """Edit follow-up details in both Final and Trial apps."""
+    db = get_database()
+    if (current_user.get("role") or "").lower() == "field_executive":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Field Executives cannot edit follow-ups.",
+        )
+
+    doc = await get_followup_doc(db, followup_id)
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Follow-up '{followup_id}' not found.",
+        )
+    await _assert_followup_access(db, doc, current_user)
+
+    now = datetime.now(timezone.utc)
+    update_fields: dict = {"updated_at": now, "updated_by": str(current_user["_id"])}
+    if payload.notes is not None:
+        clean_notes = payload.notes.strip()
+        if len(clean_notes) < 2:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notes must be at least 2 characters.")
+        update_fields["notes"] = clean_notes
+    if payload.scheduled_at is not None:
+        update_fields["scheduled_at"] = ensure_utc(payload.scheduled_at)
+    if payload.remarks is not None:
+        update_fields["remarks"] = payload.remarks.strip()
+    if payload.outcome is not None:
+        update_fields["outcome"] = payload.outcome.strip()
+
+    updated_doc = await db.followups.find_one_and_update(
+        {"_id": doc["_id"]},
+        {"$set": update_fields},
+        return_document=ReturnDocument.AFTER,
+    )
+
+    target_entity_type = "property" if doc.get("entity_type") == "property" else "enquiry"
+    target_entity_id = doc.get("property_id") if target_entity_type == "property" else doc.get("enquiry_id")
+    author_name = current_user.get("full_name") or current_user.get("email") or "User"
+    await db.activity_events.insert_one({
+        "event_type": "followup.updated",
+        "entity_type": target_entity_type,
+        "entity_id": target_entity_id or doc["followup_id"],
+        "actor_id": str(current_user["_id"]),
+        "actor_name": author_name,
+        "actor_role": current_user.get("role", "executive"),
+        "details": {
+            "followup_id": doc["followup_id"],
+            "updated_fields": [k for k in update_fields.keys() if k not in ("updated_at", "updated_by")],
+            "message": f"Follow-up edited by {author_name}",
+        },
+        "created_at": now,
+    })
     return await followup_doc_to_response(db, updated_doc)
 
 
@@ -634,10 +730,66 @@ async def cancel_followup(
     return await followup_doc_to_response(db, updated_doc)
 
 
-class FollowUpAddNote(BaseModel):
-    notes: str = Field(..., min_length=1, description="Follow-up note or conversation remarks")
-    outcome: Optional[str] = None
-    remarks: Optional[str] = None
+@router.patch("/{followup_id}", response_model=FollowUpResponse, summary="Edit follow-up notes, date/time, remarks or outcome")
+async def update_followup(
+    followup_id: str,
+    payload: FollowUpUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    """Edit follow-up details in both Final and Trial apps."""
+    db = get_database()
+    if (current_user.get("role") or "").lower() == "field_executive":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Field Executives cannot edit follow-ups.",
+        )
+
+    doc = await get_followup_doc(db, followup_id)
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Follow-up '{followup_id}' not found.",
+        )
+    await _assert_followup_access(db, doc, current_user)
+
+    now = datetime.now(timezone.utc)
+    update_fields: dict = {"updated_at": now, "updated_by": str(current_user["_id"])}
+    if payload.notes is not None:
+        clean_notes = payload.notes.strip()
+        if len(clean_notes) < 2:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notes must be at least 2 characters.")
+        update_fields["notes"] = clean_notes
+    if payload.scheduled_at is not None:
+        update_fields["scheduled_at"] = ensure_utc(payload.scheduled_at)
+    if payload.remarks is not None:
+        update_fields["remarks"] = payload.remarks.strip()
+    if payload.outcome is not None:
+        update_fields["outcome"] = payload.outcome.strip()
+
+    updated_doc = await db.followups.find_one_and_update(
+        {"_id": doc["_id"]},
+        {"$set": update_fields},
+        return_document=ReturnDocument.AFTER,
+    )
+
+    target_entity_type = "property" if doc.get("entity_type") == "property" else "enquiry"
+    target_entity_id = doc.get("property_id") if target_entity_type == "property" else doc.get("enquiry_id")
+    author_name = current_user.get("full_name") or current_user.get("email") or "User"
+    await db.activity_events.insert_one({
+        "event_type": "followup.updated",
+        "entity_type": target_entity_type,
+        "entity_id": target_entity_id or doc["followup_id"],
+        "actor_id": str(current_user["_id"]),
+        "actor_name": author_name,
+        "actor_role": current_user.get("role", "executive"),
+        "details": {
+            "followup_id": doc["followup_id"],
+            "updated_fields": [k for k in update_fields.keys() if k not in ("updated_at", "updated_by")],
+            "message": f"Follow-up edited by {author_name}",
+        },
+        "created_at": now,
+    })
+    return await followup_doc_to_response(db, updated_doc)
 
 
 @router.post("/{followup_id}/note", response_model=FollowUpResponse, summary="Admin and Executive can append conversation notes on follow-up")
@@ -703,4 +855,66 @@ async def add_followup_note(
         "created_at": now,
     })
 
+    return await followup_doc_to_response(db, updated_doc)
+
+
+@router.patch("/{followup_id}", response_model=FollowUpResponse, summary="Edit follow-up notes, date/time, remarks or outcome")
+async def update_followup(
+    followup_id: str,
+    payload: FollowUpUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    """Edit follow-up details in both Final and Trial apps."""
+    db = get_database()
+    if (current_user.get("role") or "").lower() == "field_executive":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Field Executives cannot edit follow-ups.",
+        )
+
+    doc = await get_followup_doc(db, followup_id)
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Follow-up '{followup_id}' not found.",
+        )
+    await _assert_followup_access(db, doc, current_user)
+
+    now = datetime.now(timezone.utc)
+    update_fields: dict = {"updated_at": now, "updated_by": str(current_user["_id"])}
+    if payload.notes is not None:
+        clean_notes = payload.notes.strip()
+        if len(clean_notes) < 2:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notes must be at least 2 characters.")
+        update_fields["notes"] = clean_notes
+    if payload.scheduled_at is not None:
+        update_fields["scheduled_at"] = ensure_utc(payload.scheduled_at)
+    if payload.remarks is not None:
+        update_fields["remarks"] = payload.remarks.strip()
+    if payload.outcome is not None:
+        update_fields["outcome"] = payload.outcome.strip()
+
+    updated_doc = await db.followups.find_one_and_update(
+        {"_id": doc["_id"]},
+        {"$set": update_fields},
+        return_document=ReturnDocument.AFTER,
+    )
+
+    target_entity_type = "property" if doc.get("entity_type") == "property" else "enquiry"
+    target_entity_id = doc.get("property_id") if target_entity_type == "property" else doc.get("enquiry_id")
+    author_name = current_user.get("full_name") or current_user.get("email") or "User"
+    await db.activity_events.insert_one({
+        "event_type": "followup.updated",
+        "entity_type": target_entity_type,
+        "entity_id": target_entity_id or doc["followup_id"],
+        "actor_id": str(current_user["_id"]),
+        "actor_name": author_name,
+        "actor_role": current_user.get("role", "executive"),
+        "details": {
+            "followup_id": doc["followup_id"],
+            "updated_fields": [k for k in update_fields.keys() if k not in ("updated_at", "updated_by")],
+            "message": f"Follow-up edited by {author_name}",
+        },
+        "created_at": now,
+    })
     return await followup_doc_to_response(db, updated_doc)
