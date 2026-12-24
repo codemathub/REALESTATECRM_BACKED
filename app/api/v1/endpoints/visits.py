@@ -168,13 +168,8 @@ async def create_visit(
             detail="This enquiry already has a successful meeting or closing deal. Scheduling is locked unless aborted.",
         )
 
-    # 2. Verify Property (or allow OTHER external property in Final only)
+    # 2. Verify Property (or allow OTHER external property visit)
     is_other_prop = payload.property_id.strip().upper() == "OTHER"
-    if is_other_prop and is_trial_context(auth_data.get("session")):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="External visits are not available in the Trial app.",
-        )
     prop = None
     if not is_other_prop:
         prop = await get_property_doc(db, payload.property_id)
