@@ -27,6 +27,10 @@ from backend.app.api.v1.endpoints.properties import get_property_doc
 router = APIRouter()
 
 
+class FollowUpAddNote(BaseModel):
+    notes: str = Field(..., min_length=2, max_length=2000)
+
+
 async def get_followup_doc(db, followup_id: str):
     """Fetch follow-up by sequential followup_id or MongoDB _id."""
     query = {"followup_id": followup_id}
