@@ -85,6 +85,7 @@ def enquiry_doc_to_response(doc: dict) -> EnquiryResponse:
         created_at=ensure_utc(doc.get("created_at")) or datetime.now(timezone.utc),
         updated_at=ensure_utc(doc.get("updated_at")) or datetime.now(timezone.utc),
         archived_at=ensure_utc(doc.get("archived_at")),
+        restored_at=ensure_utc(doc.get("restored_at")),
     )
 
 
@@ -708,6 +709,10 @@ async def change_enquiry_status(
         update_doc["abort_reason"] = status_in.reason or "No reason specified"
     if status_in.status in ("not_interested", "aborted"):
         update_doc["customer_id"] = None
+    if status_in.status == "new" and str(doc.get("status") or "").lower() in ("aborted", "not_interested", "cancelled", "archived", "lost"):
+        update_doc["abort_reason"] = None
+        update_doc["archived_at"] = None
+        update_doc["restored_at"] = now
     if status_in.notes:
         update_doc["notes"] = f"{doc.get('notes', '')}\n[{status_in.status.upper()}]: {status_in.notes}".strip()
 

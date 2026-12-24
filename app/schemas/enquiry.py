@@ -114,6 +114,7 @@ class EnquiryResponse(EnquiryBase):
     created_at: datetime
     updated_at: datetime
     archived_at: Optional[datetime] = None
+    restored_at: Optional[datetime] = None
 
 
 class EnquiryListResponse(BaseModel):

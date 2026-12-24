@@ -178,8 +178,13 @@ async def create_followup(
     result = await db.followups.insert_one(doc)
     doc["_id"] = result.inserted_id
 
-    # Recalculate derived enquiry timestamps
+    # Recalculate derived enquiry timestamps & move new/contacted enquiry to follow_up
     await recalculate_enquiry_followup_timestamps(db, enquiry["enquiry_id"])
+    if str(enquiry.get("status") or "new").lower() in ("new", "contacted"):
+        await db.enquiries.update_one(
+            {"enquiry_id": enquiry["enquiry_id"]},
+            {"$set": {"status": "follow_up", "updated_at": now}},
+        )
 
     # Audit event on enquiry timeline + admin activity log
     actor_name = current_user.get("full_name") or current_user.get("email") or "Staff"

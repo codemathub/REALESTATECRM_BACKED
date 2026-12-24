@@ -299,13 +299,12 @@ async def create_visit(
     result = await db.visits.insert_one(visit_doc)
     visit_doc["_id"] = result.inserted_id
 
-    # Final App: auto-update enquiry status to visit_scheduled (Trial stays manual-only)
-    if not (is_trial_context(auth_data.get("session")) or settings.APP_MODE == "trial"):
-        if enquiry.get("status") in ("new", "contacted", "follow_up", "on_hold"):
-            await db.enquiries.update_one(
-                {"enquiry_id": enquiry["enquiry_id"]},
-                {"$set": {"status": "visit_scheduled", "updated_at": now}},
-            )
+    # Auto-update enquiry status to visit_scheduled on visit scheduling (manual changes remain available anytime)
+    if enquiry.get("status") in ("new", "contacted", "follow_up", "on_hold"):
+        await db.enquiries.update_one(
+            {"enquiry_id": enquiry["enquiry_id"]},
+            {"$set": {"status": "visit_scheduled", "updated_at": now}},
+        )
 
     # Notification & Push Alert
     if assigned_to and assigned_to != user_id_str:
@@ -779,12 +778,11 @@ async def complete_visit(
                 {"property_id": prop["property_id"]},
                 {"$set": {"status": target_prop_status, "is_external": False, "closed_deal_at": now, "closed_enquiry_id": enquiry["enquiry_id"], "updated_at": now}},
             )
-            # Final App: auto-update enquiry status to deal_closed (Trial stays manual-only)
-            if not (is_trial_context(auth_data.get("session")) or settings.APP_MODE == "trial"):
-                await db.enquiries.update_one(
-                    {"enquiry_id": enquiry["enquiry_id"]},
-                    {"$set": {"status": "deal_closed", "updated_at": now}},
-                )
+            # Auto-update enquiry status to deal_closed on direct deal close
+            await db.enquiries.update_one(
+                {"enquiry_id": enquiry["enquiry_id"]},
+                {"$set": {"status": "deal_closed", "updated_at": now}},
+            )
             await broadcast_notification(
                 db=db,
                 target_roles=["super_admin", "admin"],
@@ -848,11 +846,10 @@ async def complete_visit(
     # Final App: auto-abort enquiry status when visit outcome is Not Interested (Trial stays manual-only)
     if any(k in outcome_str for k in ["not interested", "disliked", "abort"]):
         abort_reason = payload.remarks or payload.outcome or "Client Not Interested after site visit"
-        if not (is_trial_context(auth_data.get("session")) or settings.APP_MODE == "trial"):
-            await db.enquiries.update_one(
-                {"enquiry_id": doc["enquiry_id"]},
-                {"$set": {"status": "aborted", "abort_reason": abort_reason, "updated_at": now}},
-            )
+        await db.enquiries.update_one(
+            {"enquiry_id": doc["enquiry_id"]},
+            {"$set": {"status": "aborted", "abort_reason": abort_reason, "updated_at": now}},
+        )
         await log_activity(
             db=db,
             event_type="visit.not_interested",
@@ -1266,12 +1263,11 @@ async def abort_deal_from_visit(
     reason = payload.get("reason", "Client decided not to proceed after site visit.")
     remarks = payload.get("remarks")
 
-    # Final App: auto-abort enquiry status from visit abort (Trial stays manual-only)
-    if not (is_trial_context(auth_data.get("session")) or settings.APP_MODE == "trial"):
-        await db.enquiries.update_one(
-            {"enquiry_id": visit["enquiry_id"]},
-            {"$set": {"status": "aborted", "abort_reason": reason, "updated_at": now}},
-        )
+    # Auto-abort enquiry status when visit is aborted
+    await db.enquiries.update_one(
+        {"enquiry_id": visit["enquiry_id"]},
+        {"$set": {"status": "aborted", "abort_reason": reason, "updated_at": now}},
+    )
     # Update visit
     updated_doc = await db.visits.find_one_and_update(
         {"_id": visit["_id"]},
