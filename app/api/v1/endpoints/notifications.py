@@ -24,12 +24,12 @@ async def list_notifications(
     db = get_database()
     user_id_str = str(current_user["_id"])
 
-    query: dict = {"user_id": user_id_str}
+    query: dict = {"user_id": user_id_str, "is_cleared": {"$ne": True}}
     if unread_only:
         query["is_read"] = False
 
-    total = await db.notifications.count_documents({"user_id": user_id_str})
-    unread = await db.notifications.count_documents({"user_id": user_id_str, "is_read": False})
+    total = await db.notifications.count_documents({"user_id": user_id_str, "is_cleared": {"$ne": True}})
+    unread = await db.notifications.count_documents({"user_id": user_id_str, "is_read": False, "is_cleared": {"$ne": True}})
 
     docs = await db.notifications.find(query).sort("created_at", -1).limit(limit).to_list(length=limit)
 
@@ -76,8 +76,11 @@ async def mark_all_notifications_as_read(
 ):
     db = get_database()
     user_id_str = str(current_user["_id"])
-    await db.notifications.update_many({"user_id": user_id_str, "is_read": False}, {"$set": {"is_read": True}})
-    return {"message": "All notifications marked as read.", "detail": "All notifications marked as read."}
+    await db.notifications.update_many(
+        {"user_id": user_id_str, "is_cleared": {"$ne": True}},
+        {"$set": {"is_read": True, "is_cleared": True}},
+    )
+    return {"message": "All notifications marked as read and cleared.", "detail": "All notifications marked as read and cleared."}
 
 
 @router.post("/push-token", status_code=status.HTTP_200_OK)

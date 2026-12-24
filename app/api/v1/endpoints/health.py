@@ -31,5 +31,6 @@ async def health_check():
         environment=settings.ENVIRONMENT,
         database="connected",
         timestamp=datetime.now(timezone.utc),
-        version="1.0.0"
+        version="1.0.0",
+        app_mode=(settings.APP_MODE or "final").strip().lower(),
     )

@@ -3,6 +3,7 @@ from datetime import datetime, timezone, timedelta
 from typing import List
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, status, Request
+from backend.app.core.config import settings
 from backend.app.core.database import get_database
 from backend.app.core.security import generate_secure_token, hash_token, get_password_hash
 from backend.app.core.deps import get_current_user, require_roles, log_audit_event
@@ -71,7 +72,8 @@ async def create_user_direct(
             detail="Super Admin accounts cannot be provisioned via user creation.",
         )
 
-    if current_user.get("role") != "super_admin":
+    is_trial_mode = (settings.APP_MODE or "final").strip().lower() == "trial"
+    if current_user.get("role") != "super_admin" and not is_trial_mode:
         if req.role not in ["executive", "field_executive"]:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
