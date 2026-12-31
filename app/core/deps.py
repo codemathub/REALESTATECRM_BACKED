@@ -23,7 +23,12 @@ async def get_current_user_and_session(
     )
 
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        payload = jwt.decode(
+            token,
+            settings.SECRET_KEY,
+            algorithms=[settings.ALGORITHM],
+            options={"verify_exp": False},
+        )
         user_id: str = payload.get("sub")
         session_id: str = payload.get("session_id")
         token_type: str = payload.get("type")
