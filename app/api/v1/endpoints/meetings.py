@@ -845,6 +845,7 @@ async def delete_meeting(
     canonical_id = meeting["id"]
 
     await db.meetings.delete_one({"id": canonical_id})
+    await db.notifications.delete_many({"entity_type": "meeting", "entity_id": canonical_id})
     now = datetime.now(timezone.utc)
     enq_id = meeting["enquiry_id"]
     active_m_cnt = await db.meetings.count_documents({

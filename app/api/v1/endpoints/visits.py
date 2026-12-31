@@ -1321,6 +1321,7 @@ async def delete_visit(
         )
 
     await db.visits.delete_one({"visit_id": doc["visit_id"]})
+    await db.notifications.delete_many({"entity_type": "visit", "entity_id": doc["visit_id"]})
 
     await log_activity(
         db=db,

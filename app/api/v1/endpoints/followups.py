@@ -114,6 +114,7 @@ async def create_followup(
             raise HTTPException(status_code=404, detail=f"Property '{payload.property_id}' not found.")
         prop_label = prop.get("display_prop_id") or f"{prop.get('society_name', '')} ({prop['property_id']})"
         sched_at = payload.scheduled_at or now
+        fu_status = "scheduled" if payload.scheduled_at else "completed"
         doc = {
             "followup_id": followup_id,
             "entity_type": "property",
@@ -127,11 +128,38 @@ async def create_followup(
             "scheduled_at": sched_at,
             "responsible_employee": responsible,
             "notes": payload.notes,
-            "status": "scheduled",
+            "status": fu_status,
             "created_by": user_id_str,
             "created_at": now,
             "updated_at": now,
         }
+        prior_scheduled = await db.followups.find(
+            {"entity_type": "property", "property_id": prop["property_id"], "status": {"$in": ["scheduled", "due", "missed"]}}
+        ).to_list(length=50)
+        if prior_scheduled:
+            await db.followups.update_many(
+                {"entity_type": "property", "property_id": prop["property_id"], "status": {"$in": ["scheduled", "due", "missed"]}},
+                {"$set": {"status": "completed", "completed_at": now, "updated_at": now}},
+            )
+            for p_doc in prior_scheduled:
+                p_sched = ensure_utc(p_doc.get("scheduled_at"))
+                was_overdue = bool(p_sched and p_sched < now)
+                await log_activity(
+                    db=db,
+                    event_type="followup.overdue_completed" if was_overdue else "followup.reminder_completed",
+                    entity_type="property",
+                    entity_id=prop["property_id"],
+                    actor_id=user_id_str,
+                    actor_name=current_user.get("full_name", ""),
+                    actor_role=current_user.get("role", "executive"),
+                    details={
+                        "followup_id": p_doc.get("followup_id"),
+                        "due_at": p_sched.isoformat() if p_sched else None,
+                        "completed_at": now.isoformat(),
+                        "notes": payload.notes,
+                        "was_overdue": was_overdue,
+                    },
+                )
         result = await db.followups.insert_one(doc)
         doc["_id"] = result.inserted_id
         await db.activity_events.insert_one({
@@ -156,6 +184,7 @@ async def create_followup(
         )
 
     sched_at = payload.scheduled_at or now
+    fu_status = "scheduled" if payload.scheduled_at else "completed"
     doc = {
         "followup_id": followup_id,
         "entity_type": "enquiry",
@@ -169,12 +198,41 @@ async def create_followup(
         "scheduled_at": sched_at,
         "responsible_employee": responsible,
         "notes": payload.notes,
-        "status": "scheduled",
+        "status": fu_status,
         "created_by": user_id_str,
         "created_at": now,
         "updated_at": now,
     }
 
+    prior_scheduled = await db.followups.find(
+        {"enquiry_id": enquiry["enquiry_id"], "status": {"$in": ["scheduled", "due", "missed"]}}
+    ).to_list(length=50)
+    if prior_scheduled:
+        await db.followups.update_many(
+            {"enquiry_id": enquiry["enquiry_id"], "status": {"$in": ["scheduled", "due", "missed"]}},
+            {"$set": {"status": "completed", "completed_at": now, "updated_at": now}},
+        )
+        actor_name_log = current_user.get("full_name") or current_user.get("email") or "Staff"
+        for p_doc in prior_scheduled:
+            p_sched = ensure_utc(p_doc.get("scheduled_at"))
+            was_overdue = bool(p_sched and p_sched < now)
+            await log_activity(
+                db=db,
+                event_type="followup.overdue_completed" if was_overdue else "followup.reminder_completed",
+                entity_type="enquiry",
+                entity_id=enquiry["enquiry_id"],
+                actor_id=user_id_str,
+                actor_name=actor_name_log,
+                actor_role=current_user.get("role", "executive"),
+                details={
+                    "followup_id": p_doc.get("followup_id"),
+                    "enquiry_id": enquiry["enquiry_id"],
+                    "due_at": p_sched.isoformat() if p_sched else None,
+                    "completed_at": now.isoformat(),
+                    "notes": payload.notes,
+                    "was_overdue": was_overdue,
+                },
+            )
     result = await db.followups.insert_one(doc)
     doc["_id"] = result.inserted_id
 
@@ -261,13 +319,13 @@ async def list_followups(
 
     if range_filter == "today":
         query["scheduled_at"] = {"$gte": today_start, "$lt": today_end}
-        query["status"] = {"$ne": "cancelled"}
+        query["status"] = {"$in": ["scheduled", "due"]}
     elif range_filter == "upcoming":
         query["scheduled_at"] = {"$gte": today_end}
-        query["status"] = "scheduled"
+        query["status"] = {"$in": ["scheduled", "due"]}
     elif range_filter == "overdue":
         query["scheduled_at"] = {"$lt": now}
-        query["status"] = "scheduled"
+        query["status"] = {"$in": ["scheduled", "due", "missed"]}
     elif range_filter == "completed":
         query["status"] = "completed"
 
@@ -291,6 +349,18 @@ async def list_followups(
     if and_clauses:
         query["$and"] = and_clauses
 
+    # Never show pending/overdue reminders for already closed/aborted enquiries
+    if range_filter in ("today", "upcoming", "overdue") or (not enquiry_id and range_filter != "completed"):
+        closed_enq_docs = await db.enquiries.find(
+            {"status": {"$in": ["closing", "closing_initiated", "deal_closed", "fulfilled", "aborted", "not_interested", "cancelled", "lost", "archived"]}},
+            {"enquiry_id": 1, "_id": 0},
+        ).to_list(length=5000)
+        closed_enq_ids = [d["enquiry_id"] for d in closed_enq_docs if d.get("enquiry_id")]
+        if closed_enq_ids:
+            query.setdefault("$and", []).append({"enquiry_id": {"$nin": closed_enq_ids}})
+    else:
+        closed_enq_ids = []
+
     total = await db.followups.count_documents(query)
     docs = await db.followups.find(query).sort("scheduled_at", 1).skip(skip).limit(limit).to_list(length=limit)
 
@@ -303,20 +373,22 @@ async def list_followups(
             {"responsible_employee": user_id_str},
             {"created_by": user_id_str},
         ]
+    if closed_enq_ids:
+        kpi_base["enquiry_id"] = {"$nin": closed_enq_ids}
     overdue_count = await db.followups.count_documents({
         **kpi_base,
         "scheduled_at": {"$lt": now},
-        "status": "scheduled",
+        "status": {"$in": ["scheduled", "due", "missed"]},
     })
     today_count = await db.followups.count_documents({
         **kpi_base,
         "scheduled_at": {"$gte": today_start, "$lt": today_end},
-        "status": {"$ne": "cancelled"},
+        "status": {"$in": ["scheduled", "due"]},
     })
     upcoming_count = await db.followups.count_documents({
         **kpi_base,
         "scheduled_at": {"$gte": today_end},
-        "status": "scheduled",
+        "status": {"$in": ["scheduled", "due"]},
     })
 
     return FollowUpsListResponse(
@@ -531,7 +603,10 @@ async def update_followup(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notes must be at least 2 characters.")
         update_fields["notes"] = clean_notes
     if payload.scheduled_at is not None:
-        update_fields["scheduled_at"] = ensure_utc(payload.scheduled_at)
+        sched_utc = ensure_utc(payload.scheduled_at)
+        update_fields["scheduled_at"] = sched_utc
+        if sched_utc and sched_utc > now and doc.get("status") == "completed":
+            update_fields["status"] = "scheduled"
     if payload.remarks is not None:
         update_fields["remarks"] = payload.remarks.strip()
     if payload.outcome is not None:
@@ -651,7 +726,10 @@ async def update_followup(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notes must be at least 2 characters.")
         update_fields["notes"] = clean_notes
     if payload.scheduled_at is not None:
-        update_fields["scheduled_at"] = ensure_utc(payload.scheduled_at)
+        sched_utc = ensure_utc(payload.scheduled_at)
+        update_fields["scheduled_at"] = sched_utc
+        if sched_utc and sched_utc > now and doc.get("status") == "completed":
+            update_fields["status"] = "scheduled"
     if payload.remarks is not None:
         update_fields["remarks"] = payload.remarks.strip()
     if payload.outcome is not None:
@@ -769,7 +847,10 @@ async def update_followup(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notes must be at least 2 characters.")
         update_fields["notes"] = clean_notes
     if payload.scheduled_at is not None:
-        update_fields["scheduled_at"] = ensure_utc(payload.scheduled_at)
+        sched_utc = ensure_utc(payload.scheduled_at)
+        update_fields["scheduled_at"] = sched_utc
+        if sched_utc and sched_utc > now and doc.get("status") == "completed":
+            update_fields["status"] = "scheduled"
     if payload.remarks is not None:
         update_fields["remarks"] = payload.remarks.strip()
     if payload.outcome is not None:
@@ -897,7 +978,10 @@ async def update_followup(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notes must be at least 2 characters.")
         update_fields["notes"] = clean_notes
     if payload.scheduled_at is not None:
-        update_fields["scheduled_at"] = ensure_utc(payload.scheduled_at)
+        sched_utc = ensure_utc(payload.scheduled_at)
+        update_fields["scheduled_at"] = sched_utc
+        if sched_utc and sched_utc > now and doc.get("status") == "completed":
+            update_fields["status"] = "scheduled"
     if payload.remarks is not None:
         update_fields["remarks"] = payload.remarks.strip()
     if payload.outcome is not None:
