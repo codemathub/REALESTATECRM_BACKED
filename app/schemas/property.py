@@ -16,6 +16,7 @@ class PropertyBase(BaseModel):
     property_types: List[str] = Field(default_factory=list)
     bhk: Optional[str] = None
     floor: Optional[str] = None
+    tower: Optional[str] = None
     additional_rooms: List[str] = Field(default_factory=list)
     society_id: str = Field(..., min_length=1, description="Unique Society ID e.g. SOC0001")
     location: str = Field(..., min_length=1)
@@ -34,6 +35,7 @@ class PropertyBase(BaseModel):
     unavailable_reason: Optional[str] = None
     owner_name: Optional[str] = Field(default="", max_length=120)
     owner_phone: Optional[str] = Field(default="", max_length=20)
+    owner_alt_phone: Optional[str] = Field(default=None, max_length=20)
     agent_name: Optional[str] = None
     agent_phone: Optional[str] = None
     tenant_type: Optional[str] = None
@@ -103,6 +105,7 @@ class PropertyUpdate(BaseModel):
     property_types: Optional[List[str]] = None
     bhk: Optional[str] = None
     floor: Optional[str] = None
+    tower: Optional[str] = None
     additional_rooms: Optional[List[str]] = None
     society_id: Optional[str] = None
     location: Optional[str] = None
@@ -114,6 +117,7 @@ class PropertyUpdate(BaseModel):
     additional_charges: Optional[List[AdditionalCharge]] = None
     owner_name: Optional[str] = None
     owner_phone: Optional[str] = None
+    owner_alt_phone: Optional[str] = None
     agent_name: Optional[str] = None
     agent_phone: Optional[str] = None
     tenant_type: Optional[str] = None

@@ -1,6 +1,6 @@
 import math
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 from bson import ObjectId
 from pydantic import BaseModel
@@ -115,7 +115,8 @@ async def get_property_doc(db, property_id: str):
     return await db.properties.find_one({"$or": query_list})
 
 
-def property_doc_to_response(doc: dict) -> PropertyResponse:
+def property_doc_to_response(doc: dict, mask_owner_mobile: bool = False) -> PropertyResponse:
+    hide_owner_phone = mask_owner_mobile and not bool(doc.get("allow_owner_mobile", True))
     soc_id = doc.get("society_id", "")
     prop_id = doc["property_id"]
     return PropertyResponse(
@@ -127,6 +128,7 @@ def property_doc_to_response(doc: dict) -> PropertyResponse:
         property_types=doc.get("property_types") or ([s.strip() for s in str(doc.get("property_type", "")).split(",") if s.strip()] if doc.get("property_type") else []),
         bhk=doc.get("bhk"),
         floor=doc.get("floor"),
+        tower=doc.get("tower"),
         additional_rooms=doc.get("additional_rooms", []),
         society_id=soc_id,
         society_name=doc.get("society_name", ""),
@@ -141,8 +143,9 @@ def property_doc_to_response(doc: dict) -> PropertyResponse:
         maintenance_amount=float(doc["maintenance_amount"]) if doc.get("maintenance_amount") is not None else None,
         additional_charges=doc.get("additional_charges", []),
         owner_name=doc.get("owner_name", ""),
-        owner_phone=doc.get("owner_phone", ""),
-        owner_phone_normalized=doc.get("owner_phone_normalized", ""),
+        owner_phone="" if hide_owner_phone else doc.get("owner_phone", ""),
+        owner_alt_phone="" if hide_owner_phone else doc.get("owner_alt_phone"),
+        owner_phone_normalized="" if hide_owner_phone else doc.get("owner_phone_normalized", ""),
         agent_name=doc.get("agent_name"),
         agent_phone=doc.get("agent_phone"),
         agent_phone_normalized=doc.get("agent_phone_normalized"),
@@ -275,8 +278,9 @@ async def list_properties(
     cursor = db.properties.find(query).sort(sort_spec).skip(skip).limit(limit)
     items_docs = await cursor.to_list(length=limit)
 
+    is_fe = (current_user.get("role") or "").lower() == "field_executive"
     return PropertyListResponse(
-        items=[property_doc_to_response(d) for d in items_docs],
+        items=[property_doc_to_response(d, mask_owner_mobile=is_fe) for d in items_docs],
         total=total,
         page=page,
         limit=limit,
@@ -479,7 +483,8 @@ async def get_property(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Property '{property_id}' not found.",
         )
-    return property_doc_to_response(doc)
+    is_fe = (current_user.get("role") or "").lower() == "field_executive"
+    return property_doc_to_response(doc, mask_owner_mobile=is_fe)
 
 
 class PropertyNoteCreate(BaseModel):
@@ -504,9 +509,12 @@ async def add_property_note(
         )
 
     now = datetime.now(timezone.utc)
-    date_str = now.strftime("%d %b %Y, %I:%M %p")
+    ist_now = now.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    date_str = ist_now.strftime("%d %b %Y, %I:%M %p")
     author_name = current_user.get("full_name", "Staff")
-    prefix = f"[{date_str} • {author_name} ({payload.category})]: {payload.notes.strip()}"
+    cat = (payload.category or "").strip()
+    skip_cat = cat.lower() in ("", "owner call", "owner follow-up")
+    prefix = f"[{date_str} • {author_name}]: {payload.notes.strip()}" if skip_cat else f"[{date_str} • {author_name} ({cat})]: {payload.notes.strip()}"
 
     existing_notes = (existing.get("notes") or "").strip()
     new_notes = f"{prefix}\n\n{existing_notes}".strip() if existing_notes else prefix
@@ -516,12 +524,50 @@ async def add_property_note(
         {"$set": {"notes": new_notes, "updated_at": now, "updated_by": str(current_user["_id"])}},
     )
 
+    # Mark any previous pending owner follow-up reminders for this property as completed & log if overdue
+    prior_query = {
+        "status": {"$in": ["scheduled", "due", "missed"]},
+        "$or": [
+            {"property_id": property_id.upper()},
+            {"enquiry_id": property_id.upper()},
+            {"customer_id": f"OWNER-{property_id.upper()}"},
+        ],
+    }
+    prior_scheduled = await db.followups.find(prior_query).to_list(length=50)
+    if prior_scheduled:
+        await db.followups.update_many(
+            prior_query,
+            {"$set": {"status": "completed", "completed_at": now, "updated_at": now}},
+        )
+        for p_doc in prior_scheduled:
+            p_sched = ensure_utc(p_doc.get("scheduled_at"))
+            was_overdue = bool(p_sched and p_sched < now)
+            await log_activity(
+                db=db,
+                event_type="followup.overdue_completed" if was_overdue else "followup.reminder_completed",
+                entity_type="property",
+                entity_id=property_id.upper(),
+                actor_id=str(current_user["_id"]),
+                actor_name=author_name,
+                actor_role=current_user.get("role", "executive"),
+                details={
+                    "followup_id": p_doc.get("followup_id"),
+                    "due_at": p_sched.isoformat() if p_sched else None,
+                    "completed_at": now.isoformat(),
+                    "notes": payload.notes.strip(),
+                    "was_overdue": was_overdue,
+                },
+            )
+
     # If an owner callback was scheduled, register it directly in followups agenda!
     if payload.scheduled_call_at:
         from backend.app.services.sequence_service import generate_followup_id
         fu_id = await generate_followup_id(db)
         fu_doc = {
             "followup_id": fu_id,
+            "entity_type": "property",
+            "property_id": property_id.upper(),
+            "property_label": existing.get("display_prop_id") or f"{existing.get('society_name', '')} ({property_id.upper()})",
             "customer_id": f"OWNER-{property_id.upper()}",
             "customer_name": f"Owner: {existing.get('owner_name', 'Property Owner')}",
             "customer_phone": existing.get("owner_phone", ""),
@@ -531,7 +577,7 @@ async def add_property_note(
             "scheduled_at": payload.scheduled_call_at,
             "responsible_employee": str(current_user["_id"]),
             "responsible_name": author_name,
-            "notes": f"[{payload.category}] {payload.notes.strip()}",
+            "notes": payload.notes.strip() if skip_cat else f"[{cat}] {payload.notes.strip()}",
             "status": "scheduled",
             "outcome": "Owner Follow-up",
             "created_by": str(current_user["_id"]),
@@ -555,6 +601,106 @@ async def add_property_note(
         },
     )
 
+    updated = await db.properties.find_one({"property_id": property_id.upper()})
+    return property_doc_to_response(updated)
+
+
+@router.patch("/{property_id}/notes/{note_index}", response_model=PropertyResponse)
+async def edit_property_note(
+    property_id: str,
+    note_index: int,
+    payload: PropertyNoteCreate,
+    current_user: dict = Depends(require_roles(["super_admin", "admin"])),
+):
+    """Edit an existing Owner Follow-up note entry by index (Admin / Super Admin only)."""
+    db = get_database()
+    existing = await db.properties.find_one({"property_id": property_id.upper()})
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Property '{property_id}' not found.",
+        )
+
+    raw_notes = str(existing.get("notes") or "")
+    lines = [ln.strip() for ln in re.split(r"\n+", raw_notes) if ln.strip()]
+    note_line_indices = [i for i, ln in enumerate(lines) if re.match(r"^\[([^\]]+)\]:\s*(.+)$", ln)]
+    if note_index < 0 or note_index >= len(note_line_indices):
+        raise HTTPException(status_code=404, detail="Follow-up note not found.")
+
+    target_line_idx = note_line_indices[note_index]
+    m = re.match(r"^\[([^\]]+)\]:\s*(.+)$", lines[target_line_idx])
+    raw_header = m.group(1) if m else ""
+    clean_header = re.sub(r"\s*\([^)]+\)\s*$", "", raw_header).strip()
+    if not clean_header:
+        ist_now = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=5, minutes=30)))
+        clean_header = f"{ist_now.strftime('%d %b %Y, %I:%M %p')} • {current_user.get('full_name', 'Staff')}"
+
+    cat = (payload.category or "").strip()
+    skip_cat = cat.lower() in ("", "owner call", "owner follow-up")
+    lines[target_line_idx] = (
+        f"[{clean_header}]: {payload.notes.strip()}"
+        if skip_cat
+        else f"[{clean_header} ({cat})]: {payload.notes.strip()}"
+    )
+
+    now = datetime.now(timezone.utc)
+    new_notes = "\n\n".join(lines)
+    await db.properties.update_one(
+        {"property_id": property_id.upper()},
+        {"$set": {"notes": new_notes, "updated_at": now, "updated_by": str(current_user["_id"])}},
+    )
+
+    if payload.scheduled_call_at:
+        active_rem = await db.followups.find_one({
+            "status": {"$in": ["scheduled", "due"]},
+            "$or": [
+                {"property_id": property_id.upper()},
+                {"enquiry_id": property_id.upper()},
+                {"customer_id": f"OWNER-{property_id.upper()}"},
+            ],
+        })
+        rem_notes = payload.notes.strip() if skip_cat else f"[{cat}] {payload.notes.strip()}"
+        if active_rem:
+            await db.followups.update_one(
+                {"_id": active_rem["_id"]},
+                {"$set": {"scheduled_at": payload.scheduled_call_at, "scheduled_date": payload.scheduled_call_at, "notes": rem_notes, "updated_at": now}},
+            )
+        else:
+            from backend.app.services.sequence_service import generate_followup_id
+            fu_id = await generate_followup_id(db)
+            author_name = current_user.get("full_name", "Staff")
+            await db.followups.insert_one({
+                "followup_id": fu_id,
+                "entity_type": "property",
+                "property_id": property_id.upper(),
+                "property_label": existing.get("display_prop_id") or f"{existing.get('society_name', '')} ({property_id.upper()})",
+                "customer_id": f"OWNER-{property_id.upper()}",
+                "customer_name": f"Owner: {existing.get('owner_name', 'Property Owner')}",
+                "customer_phone": existing.get("owner_phone", ""),
+                "enquiry_id": property_id.upper(),
+                "enquiry_requirement": f"Inventory #{property_id.upper()} ({existing.get('society_name', '')})",
+                "scheduled_date": payload.scheduled_call_at,
+                "scheduled_at": payload.scheduled_call_at,
+                "responsible_employee": str(current_user["_id"]),
+                "responsible_name": author_name,
+                "notes": rem_notes,
+                "status": "scheduled",
+                "outcome": "Owner Follow-up",
+                "created_by": str(current_user["_id"]),
+                "created_at": now,
+                "updated_at": now,
+            })
+
+    await log_activity(
+        db=db,
+        event_type="property.note_updated",
+        entity_type="property",
+        entity_id=property_id.upper(),
+        actor_id=str(current_user["_id"]),
+        actor_name=current_user.get("full_name", "Staff"),
+        actor_role=current_user.get("role", "admin"),
+        details={"note_index": note_index, "category": payload.category, "notes": payload.notes.strip()},
+    )
     updated = await db.properties.find_one({"property_id": property_id.upper()})
     return property_doc_to_response(updated)
 

@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -47,6 +47,7 @@ class EnquiryBase(BaseModel):
     responsible_employee_id: Optional[str] = None
     notes: Optional[str] = None
     allow_customer_mobile: bool = True
+    deal_closure_checklist: Optional[Dict[str, Any]] = None
 
 
 class EnquiryCreate(EnquiryBase):
@@ -80,6 +81,7 @@ class EnquiryUpdate(BaseModel):
     responsible_employee_id: Optional[str] = None
     notes: Optional[str] = None
     allow_customer_mobile: Optional[bool] = None
+    deal_closure_checklist: Optional[Dict[str, Any]] = None
 
 
 class EnquiryStatusChange(BaseModel):

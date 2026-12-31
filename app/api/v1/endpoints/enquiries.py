@@ -77,6 +77,7 @@ def enquiry_doc_to_response(doc: dict) -> EnquiryResponse:
         reassigned_from_name=doc.get("reassigned_from_name"),
         notes=doc.get("notes"),
         allow_customer_mobile=bool(doc.get("allow_customer_mobile", True)),
+        deal_closure_checklist=doc.get("deal_closure_checklist"),
         last_followup_at=ensure_utc(doc.get("last_followup_at")),
         next_followup_at=ensure_utc(doc.get("next_followup_at")),
         created_by=str(doc.get("created_by", "")),
@@ -170,10 +171,12 @@ async def list_enquiries(
             query["$or"] = [
                 {"claimed_by": user_id_str},
                 {"responsible_employee_id": user_id_str},
+                {"assigned_to": user_id_str},
                 {
                     "$and": [
                         {"$or": [{"claimed_by": None}, {"claimed_by": {"$exists": False}}]},
                         {"$or": [{"responsible_employee_id": None}, {"responsible_employee_id": {"$exists": False}}]},
+                        {"status": {"$nin": ["closing", "closing_initiated", "deal_closed", "fulfilled", "aborted", "not_interested", "cancelled", "lost", "archived"]}},
                     ]
                 },
             ]
@@ -445,6 +448,10 @@ def _can_executive_access_enquiry(doc: dict, user_id_str: str) -> bool:
     claimed_by = str(doc.get("claimed_by") or "")
     assigned_to = str(doc.get("assigned_to") or "")
     resp_emp = str(doc.get("responsible_employee_id") or "")
+    closed_by = str(doc.get("closed_by") or "")
+    st = str(doc.get("status") or "").lower()
+    if st in ("closing", "closing_initiated", "deal_closed", "fulfilled", "aborted", "not_interested", "cancelled", "lost", "archived"):
+        return user_id_str in (claimed_by, assigned_to, resp_emp, closed_by)
     if not claimed_by and not assigned_to and not resp_emp:
         return True
     return user_id_str in (claimed_by, assigned_to, resp_emp)
@@ -634,12 +641,17 @@ async def update_enquiry(
     update_fields["updated_by"] = str(current_user["_id"])
 
     await db.enquiries.update_one({"enquiry_id": doc["enquiry_id"]}, {"$set": update_fields})
-    if doc.get("customer_id") and ("lead_source" in update_fields or "lead_source_other" in update_fields):
+    if doc.get("customer_id") and any(k in update_fields for k in ("lead_source", "lead_source_other", "customer_phone", "customer_name")):
         cust_sync: dict = {"updated_at": now}
         if "lead_source" in update_fields:
             cust_sync["lead_source"] = update_fields["lead_source"]
         if "lead_source_other" in update_fields and update_fields["lead_source_other"] is not None:
             cust_sync["lead_source_other"] = update_fields["lead_source_other"]
+        if "customer_phone" in update_fields and update_fields["customer_phone"]:
+            cust_sync["primary_phone"] = update_fields["customer_phone"]
+            cust_sync["primary_phone_normalized"] = update_fields["customer_phone_normalized"]
+        if "customer_name" in update_fields and update_fields["customer_name"]:
+            cust_sync["name"] = update_fields["customer_name"]
         await db.customers.update_one({"customer_id": doc["customer_id"]}, {"$set": cust_sync})
     updated = await db.enquiries.find_one({"enquiry_id": doc["enquiry_id"]})
 
@@ -668,16 +680,80 @@ async def update_enquiry(
             if old_val != new_val:
                 changed_summary[k] = {"from": str(old_val) if old_val is not None else None, "to": str(new_val) if new_val is not None else None}
 
-    await log_activity(
-        db=db,
-        event_type="enquiry.updated",
-        entity_type="enquiry",
-        entity_id=doc["enquiry_id"],
-        actor_id=str(current_user["_id"]),
-        actor_name=current_user.get("full_name", ""),
-        actor_role=current_user.get("role", ""),
-        details={"updated_fields": list(changed_summary.keys()) or list(update_fields.keys()), "changes": changed_summary},
-    )
+    if "deal_closure_checklist" in update_fields and isinstance(update_fields["deal_closure_checklist"], dict):
+        chk = update_fields["deal_closure_checklist"]
+        done_labels = []
+        pending_labels = []
+        checks = [
+            ("aadhaar_owner", "Owner Aadhaar"),
+            ("photo_owner", "Owner Photo"),
+            ("aadhaar_tenant", "Tenant Aadhaar"),
+            ("photo_tenant_family", "Tenant & Family Photo"),
+            ("aadhaar_tenant_family", "Tenant Family Aadhaar"),
+            ("working_id_tenant", "Tenant Working ID"),
+        ]
+        for k_chk, lbl in checks:
+            if chk.get(k_chk):
+                done_labels.append(lbl)
+            else:
+                pending_labels.append(lbl)
+        if chk.get("police_verification") == "Yes":
+            done_labels.append("Police Verification (Yes)")
+        else:
+            pending_labels.append("Police Verification (No)")
+        if chk.get("rent_agreement") == "Signed":
+            done_labels.append("Rent Agreement (Signed)")
+        else:
+            pending_labels.append("Rent Agreement (Not Signed)")
+        if chk.get("is_broker"):
+            if chk.get("aadhaar_broker"):
+                done_labels.append("Broker Aadhaar")
+            else:
+                pending_labels.append("Broker Aadhaar")
+
+        party_parts = []
+        if chk.get("owner_name") or chk.get("owner_phone"):
+            owner_alt = f", Alt: {chk.get('owner_alt_phone')}" if chk.get("owner_alt_phone") else ""
+            party_parts.append(f"Owner: {chk.get('owner_name') or '—'} ({chk.get('owner_phone') or '—'}{owner_alt})")
+        if chk.get("tenant_name") or chk.get("tenant_phone"):
+            tenant_alt = f", Alt: {chk.get('tenant_alt_phone')}" if chk.get("tenant_alt_phone") else ""
+            party_parts.append(f"Tenant: {chk.get('tenant_name') or '—'} ({chk.get('tenant_phone') or '—'}{tenant_alt})")
+        if chk.get("is_broker") and (chk.get("broker_name") or chk.get("broker_phone")):
+            party_parts.append(f"Broker: {chk.get('broker_name') or '—'} ({chk.get('broker_phone') or '—'})")
+
+        status_text = "All documents verified (Deal Closed Green)" if not pending_labels else f"Pending: {', '.join(pending_labels)}"
+        msg_parts = [status_text]
+        if done_labels:
+            msg_parts.append(f"Completed: {', '.join(done_labels)}")
+        if party_parts:
+            msg_parts.append(" | ".join(party_parts))
+
+        await log_activity(
+            db=db,
+            event_type="enquiry.deal_checklist_updated",
+            entity_type="enquiry",
+            entity_id=doc["enquiry_id"],
+            actor_id=str(current_user["_id"]),
+            actor_name=current_user.get("full_name", ""),
+            actor_role=current_user.get("role", ""),
+            details={
+                "message": " • ".join(msg_parts),
+                "completed": done_labels,
+                "pending": pending_labels,
+                "finalized": len(pending_labels) == 0,
+            },
+        )
+    else:
+        await log_activity(
+            db=db,
+            event_type="enquiry.updated",
+            entity_type="enquiry",
+            entity_id=doc["enquiry_id"],
+            actor_id=str(current_user["_id"]),
+            actor_name=current_user.get("full_name", ""),
+            actor_role=current_user.get("role", ""),
+            details={"updated_fields": list(changed_summary.keys()) or list(update_fields.keys()), "changes": changed_summary},
+        )
 
     return enquiry_doc_to_response(updated)
 
@@ -924,6 +1000,21 @@ async def close_enquiry_deal(
                 }
             },
         )
+
+    # 6b. Cancel any pending/overdue follow-up reminders for this closed enquiry
+    await db.followups.update_many(
+        {
+            "enquiry_id": enquiry["enquiry_id"],
+            "status": {"$in": ["scheduled", "due", "missed"]},
+        },
+        {
+            "$set": {
+                "status": "cancelled",
+                "cancellation_reason": "Deal moved to closing / closed",
+                "updated_at": now,
+            }
+        },
+    )
 
     # 7. Broadcast in-app & push notification
     target_property_status = "reserved"
